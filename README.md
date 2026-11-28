@@ -4,8 +4,9 @@ Independent, notebook-based implementations inspired by Stanford CS329A:
 Self-Improving AI Agents.
 
 This repository is a work in progress. The first two modules are present now:
-test-time compute scaling and robust verification. Remaining sections are
-planned from the CS329A syllabus at https://cs329a.stanford.edu/.
+test-time compute scaling and robust verification. Module 03 includes the
+WebShop data exploration and ReAct experiment. Remaining sections are planned
+from the CS329A syllabus at https://cs329a.stanford.edu/.
 
 ## Course Reference
 
@@ -25,7 +26,7 @@ future research directions.
 | --- | --- | --- | --- |
 | 01 - Test-Time Compute | In progress / implemented | `modules/01_test_time_compute/` | GSM8K reasoning with baseline sampling, self-consistency, difficulty bins, and sequential revision chains |
 | 02 - Robust Verification | In progress / implemented | `modules/02_robust_verification/` | HumanEval code generation with pass@k, oracle best-of-N, public-test verifiers, and LLM judge selection |
-| 03 - Learning from Feedback with Tools/Code | Planned | TBD | Execution feedback, tool use, ReAct-style loops, and constitutional or AI-feedback methods |
+| 03 - Learning from Feedback with Tools/Code | In progress | [Module 03](modules/03_learning_from_feedback_with_tools/) | ReAct shopping agents and evaluation on WebShop |
 | 04 - Multi-Step Reasoning and Planning | Planned | TBD | Decomposition, planning, tree search, adaptive branching, and agentic workflows |
 | 05 - Train-Time Scaling / RL | Planned | TBD | Self-training, reinforcement learning for reasoning, and scalable post-training systems |
 | 06 - Open-Ended Evolution of Agents | Planned | TBD | Automated agent design, AI scientist-style loops, and open-ended improvement |
@@ -78,8 +79,8 @@ substantial memory depending on the selected model.
 ### Google Colab
 
 ```bash
-!git clone https://github.com/dariuscparker/Self-Improving-Agent-Projects.git
-%cd Self-Improving-Agent-Projects
+!git clone https://github.com/dariuscparker/Self-Improving-Agents-Lab.git
+%cd Self-Improving-Agents-Lab
 !pip install -r requirements.txt
 ```
 

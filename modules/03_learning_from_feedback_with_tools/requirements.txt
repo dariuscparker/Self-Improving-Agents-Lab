@@ -1,0 +1,3 @@
+-r 03_react/requirements.txt
+nbclient
+ipykernel

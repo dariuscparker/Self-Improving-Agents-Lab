@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 react_webshop_results/
 .env
+!.env.example
 
 !/data/
 /data/*
