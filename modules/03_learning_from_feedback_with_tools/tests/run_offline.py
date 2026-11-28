@@ -14,8 +14,10 @@ NOTEBOOKS = (
 
 
 def run():
+    """Execute both WebShop notebooks in temporary copies with model calls disabled."""
     with TemporaryDirectory() as directory:
         copy = Path(directory) / "study"
+        # Keep local credentials and generated results outside the test copy.
         shutil.copytree(MODULE, copy, ignore=shutil.ignore_patterns(
             "__pycache__", ".ipynb_checkpoints", ".env", "outputs", "results", "react_webshop_results",
         ))
@@ -26,6 +28,7 @@ def run():
             for cell in notebook.cells:
                 if cell.cell_type != "code":
                     continue
+                # Use the test environment's dependencies and skip hosted evaluations.
                 if cell.source.startswith("%pip"):
                     cell.source = "# Dependencies installed in the test environment."
                 if cell.id == "experiment-settings" and path.name == "03_react_webshop_exp.ipynb":

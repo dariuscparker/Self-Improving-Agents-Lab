@@ -1,19 +1,20 @@
-"""Shared data exploration, shopping simulator, and hosted-agent evaluation helpers."""
+"""Shared data preparation, agent evaluation, and display for the WebShop notebooks."""
 from __future__ import annotations
 
-from collections import Counter
 from itertools import product
 import json
-import math
 import os
 from pathlib import Path
 from random import Random
 import re
+import sys
 from tempfile import NamedTemporaryFile
 import time
 
 import pandas as pd
 import requests
+
+from webshopenv import WebShopEnv, extract_price_limit, query_from_instruction, words
 
 WEBSHOP_BASE_URL = (
     'https://huggingface.co/datasets/'
@@ -25,25 +26,34 @@ WEBSHOP_FILES = (
     'items_human_ins.json',
 )
 
-_ACTION_RE = re.compile(r'(?im)^\s*Action(?:\s+\d+)?\s*:\s*(search|click)\[(.*?)\]\s*$')
-_THOUGHT_RE = re.compile(r'(?im)^\s*Thought(?:\s+\d+)?\s*:\s*(.+)$')
-_PRICE_RE = re.compile(r'\$\s*([\d,]+(?:\.\d+)?)')
-_PRICE_LIMIT_RE = re.compile(
-    r'(?:less than|under|below|cheaper than|lower than|at most|<=)\s*\$?\s*(\d+(?:\.\d+)?)',
-    flags=re.I,
-)
-_SEARCH_STOP = set(
-    'a an the i m s t re ve ll d me my we you with for in on of to and or buy find get need look '
-    'looking want would like product item something that is are be under below less than price'.split()
-)
+_NOTEBOOK_HELPERS = {
+    'eda': {
+        'check_option_alignment', 'compute_dataset_alignment', 'connect_webshop_data',
+        'display_light_table', 'download_webshop_data', 'load_webshop_raw', 'parse_price',
+        'plot_catalog_overview', 'print_instruction_summary', 'summarize_catalog_quality',
+    },
+    'exp': {
+        'WebShopEnv', 'build_goals', 'build_synthetic_goals', 'display_light_table',
+        'display_held_out_results', 'display_task_counts', 'preview_synthetic_requests',
+        'format_agent_prompt', 'load_webshop_experiment_data', 'normalize_products',
+        'plot_searchable_catalog', 'prepare_experiment_task_sets', 'query_from_instruction',
+        'run_and_display_evaluation', 'run_practice_checkout',
+    },
+}
+
+# Notebook setup and dataset loading
 
 
-def words(text):
-    """Lowercase alphanumeric tokenization."""
-    return re.findall(r'[a-z0-9]+', str(text).lower())
+def prepare_webshop_notebook(kind, module):
+    """Check the selected notebook's helper functions and register the loaded module."""
+    missing = _NOTEBOOK_HELPERS[kind] - vars(module).keys()
+    if missing:
+        raise ImportError(f'WebShop {kind} needs these helper functions: {", ".join(sorted(missing))}.')
+    sys.modules['helpers'] = module
 
 
 def _webshop_data_dir(data_dir):
+    """Resolve the dataset cache path, defaulting to the directory beside this module."""
     return Path(__file__).resolve().parent / 'data' if data_dir is None else Path(data_dir)
 
 
@@ -97,6 +107,12 @@ def load_webshop_raw(data_dir=None):
     return raw_products, raw_attributes, raw_instructions
 
 
+# Catalog normalization
+
+_PRICE_RE = re.compile(r'\$\s*([\d,]+(?:\.\d+)?)')
+
+
+
 def parse_price(pricing_text):
     """Extract the first numeric dollar amount from a WebShop pricing string."""
     match = _PRICE_RE.search(str(pricing_text or ''))
@@ -132,6 +148,7 @@ def parse_customization_options(raw_options):
 
 
 def _clean_description(raw_product):
+    """Combine the available description fields into one searchable string."""
     parts = []
     full = str(raw_product.get('full_description') or '').strip()
     if full:
@@ -173,10 +190,7 @@ def normalize_products(raw_products, raw_attributes=None):
     return normalized
 
 
-def extract_price_limit(instruction):
-    """Extract an explicit upper price constraint from a shopping instruction, if any."""
-    match = _PRICE_LIMIT_RE.search(str(instruction or ''))
-    return float(match.group(1)) if match else None
+# Shopping tasks and experiment splits
 
 
 def _match_required_options(entry, product_options):
@@ -253,6 +267,7 @@ def build_synthetic_goals(products, raw_attributes, seed):
         price_limit = max(rng.sample(thresholds, 2)) if len(thresholds) >= 2 else None
         budget_text = f', with a maximum price of ${price_limit}' if price_limit is not None else ''
         names = sorted(item['options'])
+        # Each available combination of options becomes a separate shopping request.
         for combination in product(*(item['options'][name] for name in names)):
             options = dict(zip(names, combination))
             option_text = ', '.join(f'{name}: {value}' for name, value in options.items())
@@ -273,6 +288,23 @@ def split_synthetic_goals(goals, development_count, evaluation_count, seed):
     """Draw reproducible, disjoint task splits from the synthetic pool."""
     sampled = Random(seed).sample(goals, development_count + evaluation_count)
     return sampled[:development_count], sampled[development_count:]
+
+
+def prepare_experiment_task_sets(
+    synthetic_tasks, catalog, instructions, attributes, development_count,
+    evaluation_count, seed, *, matched_human_count,
+):
+    """Prepare the development and held-out request sets."""
+    development, synthetic_held_out = split_synthetic_goals(
+        synthetic_tasks, development_count, evaluation_count, seed,
+    )
+    human_tasks = build_goals(catalog, instructions, attributes, requested_options_only=True)
+    if len(human_tasks) != matched_human_count:
+        raise ValueError('Every matched human request needs an evaluation goal.')
+    return development, {'Synthetic held-out': synthetic_held_out, 'Human-written': human_tasks}
+
+
+# Dataset joins and exploration
 
 
 def compute_dataset_alignment(raw_products, raw_instructions):
@@ -367,6 +399,9 @@ def print_instruction_summary(connected):
     print(f'Matched instructions specifying product options: {has_options.sum()}/{len(connected)}')
 
 
+# Notebook displays
+
+
 def display_light_table(frame):
     """Display a DataFrame with the notebook's light palette."""
     from IPython.display import display
@@ -391,6 +426,20 @@ table.webshop-light-table tbody tr:nth-child(even) { background-color: #f5f8fc; 
         'text/html': style + frame.to_html(classes='webshop-light-table', border=0),
         'text/plain': frame.to_string(),
     }, raw=True)
+
+
+def display_task_counts(development_tasks, evaluation_sets):
+    """Show the number of requests in each experiment split."""
+    rows = [{'Task set': 'Synthetic development', 'Requests': len(development_tasks)}]
+    rows.extend({'Task set': name, 'Requests': len(tasks)} for name, tasks in evaluation_sets.items())
+    display_light_table(pd.DataFrame(rows))
+
+
+def preview_synthetic_requests(tasks, limit=2):
+    """Show the size of the synthetic pool and a few requests without their answer keys."""
+    print(f'Local synthetic task pool: {len(tasks):,}')
+    for task in tasks[:limit]:
+        print(f"{task['id']}  {task['instruction']}")
 
 
 def plot_catalog_overview(category_counts, parsed_prices):
@@ -467,6 +516,9 @@ def plot_searchable_catalog(products):
     plot_catalog_overview(category_counts, listings['price'])
 
 
+# Catalog option checks
+
+
 def _listed_option_values(raw_options):
     """Extract lowercase values from the catalog's list-valued option fields."""
     values = set()
@@ -502,199 +554,43 @@ def check_option_alignment(connected):
     return pd.DataFrame(checks, columns=['asin', 'requested_options', 'all_present_on_product'])
 
 
-class WebShopEnv:
-    """Observable WebShop-style state machine over the 1,000-product catalog.
-
-    States: home -> results -> item -> done.
-    Targets (`target_id`, `target_attributes`, `required_options`) stay hidden
-    from observations and are only evaluated on `click[Buy Now]`.
-    """
-
-    def __init__(self, products, results_limit=5):
-        self.products = {p['id']: p for p in products}
-        self.results_limit = results_limit
-        self.done = True
-        self._build_search_index(products)
-
-    def _build_search_index(self, products):
-        n_docs = max(len(products), 1)
-        doc_freq = Counter()
-        self._doc_tokens = {}
-        self._title_tokens = {}
-        for p in products:
-            t_tokens = set(words(p['title']))
-            d_tokens = set(words(f"{p['title']} {p['category']} {p['product_category']} {p['description']}"))
-            self._title_tokens[p['id']] = t_tokens
-            self._doc_tokens[p['id']] = d_tokens
-            doc_freq.update(d_tokens)
-        self._idf = {tok: math.log((n_docs + 1) / (df + 1)) + 1.0 for tok, df in doc_freq.items()}
-
-    def _search_rank(self, query):
-        q_tokens = [t for t in words(query) if t not in _SEARCH_STOP] or words(query)
-        if not q_tokens:
-            return []
-        q_set = set(q_tokens)
-        phrase = ' '.join(q_tokens)
-        scored = []
-        for pid, d_tokens in self._doc_tokens.items():
-            overlap = q_set & d_tokens
-            if not overlap:
-                continue
-            title_hits = q_set & self._title_tokens[pid]
-            score = sum(self._idf.get(t, 1.0) for t in overlap)
-            score += 1.5 * sum(self._idf.get(t, 1.0) for t in title_hits)
-            if phrase and phrase in self.products[pid]['title'].lower():
-                score += 3.0
-            scored.append((-score, pid))
-        scored.sort()
-        return [pid for _, pid in scored[:self.results_limit]]
-
-    def reset(self, goal):
-        self.goal = goal
-        self.page, self.current, self.results = 'home', None, []
-        self.selected, self.history = {}, []
-        self.done, self.steps, self.invalid = False, 0, 0
-        return f"Shopping home. Instruction: {goal['instruction']}\nAvailable: search[query]"
-
-    def observation(self, show_full_desc=False):
-        if self.page == 'home':
-            return 'Shopping home. Available: search[query]'
-        if self.page == 'results':
-            lines = ['Search results. Click a bracketed product ID:']
-            for pid in self.results:
-                p = self.products[pid]
-                lines.append(f"[{pid}] {p['title'][:110]} | {p['price_text']} ({p['category']})")
-            lines.append('[Back to Search]')
-            return '\n'.join(lines)
-        if self.page == 'item':
-            p = self.products[self.current]
-            desc = p['description'] if show_full_desc else (p['description'][:320] + ('...' if len(p['description']) > 320 else ''))
-            opt_lines = [
-                f"{name}: " + ' '.join(f'[{val}]' for val in vals)
-                for name, vals in p['options'].items()
-            ]
-            opts_block = '\n'.join(opt_lines) if opt_lines else 'Options: none'
-            return (
-                f"Item [{p['id']}] {p['title']} | {p['price_text']} | Category: {p['category']}\n"
-                f"Description: {desc or 'No description provided.'}\n"
-                f"{opts_block}\n"
-                f"Selected: {self.selected}\n"
-                "[Description] [Buy Now] [Back to Results] [Back to Search]"
-            )
-        return 'Episode completed.'
-
-    def _score_purchase(self, product):
-        haystack = ' '.join([
-            product['title'],
-            product['description'],
-            product['category'],
-            product['product_category'],
-            ' '.join(product['attributes']),
-        ]).lower()
-        hay_words = set(words(haystack))
-
-        target_attrs = self.goal.get('target_attributes') or []
-        attr_hits = 0
-        for attr in target_attrs:
-            attr_l = attr.lower()
-            attr_toks = set(words(attr_l))
-            if attr_l in haystack or (attr_toks and attr_toks <= hay_words):
-                attr_hits += 1
-
-        req_opts = self.goal.get('required_options') or {}
-        opt_hits = sum(
-            1 for k, v in req_opts.items()
-            if str(self.selected.get(k, '')).casefold() == str(v).casefold()
-        )
-        option_score = (opt_hits / len(req_opts)) if req_opts else 1.0
-
-        price_limit = self.goal.get('price_limit')
-        has_price_req = price_limit is not None
-        price_ok = (product['price'] is not None and product['price'] <= price_limit) if has_price_req else True
-
-        total_criteria = len(target_attrs) + len(req_opts) + (1 if has_price_req else 0)
-        matched_criteria = attr_hits + opt_hits + (1 if (has_price_req and price_ok) else 0)
-        reward = (matched_criteria / total_criteria) if total_criteria > 0 else float(product['id'] == self.goal['target_id'])
-        if has_price_req and not price_ok:
-            reward *= 0.5
-        exact_match = float(product['id'] == self.goal['target_id'] and option_score == 1.0)
-        return round(reward, 4), exact_match
-
-    def step(self, action):
-        if self.done:
-            raise RuntimeError('Episode ended. Call reset before another task.')
-        self.steps += 1
-        match = re.fullmatch(r'\s*(search|click)\[(.*?)\]\s*', str(action), flags=re.I | re.S)
-        reward, exact_match, done, valid = 0.0, 0.0, False, True
-        if not match:
-            message, valid = 'Invalid syntax. Use search[...] or click[...].', False
-        else:
-            verb, label = match.group(1).lower(), match.group(2).strip()
-            label_l = label.lower()
-            if verb == 'search':
-                if self.page not in {'home', 'results'}:
-                    message, valid = 'Search unavailable on item page. Click Back to Results or Back to Search first.', False
-                else:
-                    self.results = self._search_rank(label)
-                    self.page = 'results'
-                    message = self.observation() if self.results else 'No matching products. Try a broader or different search.'
-            elif label_l == 'back to search' and self.page in {'results', 'item'}:
-                self.page, self.current, self.results, self.selected = 'home', None, [], {}
-                message = self.observation()
-            elif label_l == 'back to results' and self.page == 'item' and self.results:
-                self.page, self.current, self.selected = 'results', None, {}
-                message = self.observation()
-            elif self.page == 'results':
-                matched_pid = next((pid for pid in self.results if pid.casefold() == label.casefold()), None)
-                if matched_pid:
-                    self.page, self.current, self.selected = 'item', matched_pid, {}
-                    message = self.observation()
-                else:
-                    message, valid = 'Product ID not in current search results.', False
-            elif self.page == 'item' and label_l == 'description':
-                message = self.observation(show_full_desc=True)
-            elif self.page == 'item' and label_l == 'buy now':
-                product = self.products[self.current]
-                reward, exact_match = self._score_purchase(product)
-                self.done, self.page, done = True, 'done', True
-                message = (
-                    f"Purchase simulated; episode finished. "
-                    f"WebShop Reward: {reward:.2f} | Exact Target Match: {exact_match:.1f}"
-                )
-            elif self.page == 'item':
-                product = self.products[self.current]
-                option = next(
-                    ((k, v) for k, vals in product['options'].items() for v in vals
-                     if v.casefold() == label.casefold()),
-                    None,
-                )
-                if option:
-                    self.selected[option[0]] = option[1]
-                    message = f"Selected {option[0]}: {option[1]}\n{self.observation()}"
-                else:
-                    message, valid = 'Not a clickable option on this item page.', False
-            else:
-                message, valid = 'Action not allowed in current state.', False
-        if not valid:
-            self.invalid += 1
-        self.history.append({
-            'step': self.steps,
-            'action': action,
-            'observation': message,
-            'valid': valid,
-            'reward': reward,
-            'exact_match': exact_match,
-        })
-        return message, reward, done, {'valid': valid, 'page': self.page, 'exact_match': exact_match}
+# Practice checkout
 
 
-def query_from_instruction(instruction):
-    """Strip conversational stop-words from an instruction to form a search query."""
-    cleaned = _PRICE_LIMIT_RE.sub('', str(instruction or ''))
-    return ' '.join(tok for tok in words(cleaned) if tok not in _SEARCH_STOP)
+def choose_first_options(env):
+    """Select and report the first value in each option group on the open listing."""
+    for name, values in env.products[env.current]['options'].items():
+        choice = values[0]
+        env.step(f'click[{choice}]')
+        print(f'Picked {name}: {choice}')
+
+
+def run_practice_checkout(goal, catalog, *, results_limit):
+    """Walk through one checkout with a fixed policy and print the store responses."""
+    store = WebShopEnv(catalog, results_limit=results_limit)
+    print(store.reset(goal))
+
+    search_action = f"search[{query_from_instruction(goal['instruction'])}]"
+    results, _, _, _ = store.step(search_action)
+    print(f'\n{search_action}\n{results}')
+    if not store.results:
+        return store
+
+    open_action = f'click[{store.results[0]}]'
+    item, _, _, _ = store.step(open_action)
+    print(f'\n{open_action}\n{item}\n')
+    choose_first_options(store)
+
+    confirmation, _, _, _ = store.step('click[Buy Now]')
+    print(f'\nclick[Buy Now]\n{confirmation}')
+    return store
+
+
+# Agent episode records and action parsing
 
 
 def _episode_summary(env, method, goal, status, trace, seconds=0.0, tokens=None):
+    """Record a shopping attempt's outcome, action trace, and model usage."""
     last = env.history[-1] if env.history else {}
     return {
         'id': goal['id'],
@@ -714,6 +610,10 @@ def _episode_summary(env, method, goal, status, trace, seconds=0.0, tokens=None)
     }
 
 
+_ACTION_RE = re.compile(r'(?im)^\s*Action(?:\s+\d+)?\s*:\s*(search|click)\[(.*?)\]\s*$')
+_THOUGHT_RE = re.compile(r'(?im)^\s*Thought(?:\s+\d+)?\s*:\s*(.+)$')
+
+
 def parse_thought_and_action(raw):
     """Extract optional `Thought:` line and `Action: search[...]|click[...]` from LLM output."""
     text = str(raw or '')
@@ -722,6 +622,9 @@ def parse_thought_and_action(raw):
     thought = thought_m.group(1).strip() if thought_m else None
     action = f'{action_m.group(1).lower()}[{action_m.group(2).strip()}]' if action_m else None
     return thought, action
+
+
+# Hosted model access
 
 
 def _key_from_dotenv(names):
@@ -746,6 +649,7 @@ def _key_from_dotenv(names):
 
 
 def _api_key(provider):
+    """Find the selected provider's key in the environment, .env, or Colab Secrets."""
     names = {
         'groq': ('GROQ_API_KEY',),
         'openai': ('OPENAI_API_KEY', 'OPENAI__API_KEY'),
@@ -784,6 +688,7 @@ def build_client(provider='groq'):
 
 
 def ask_model(client, system, prompt, cfg):
+    """Send a chat request and return the response text, token count, and elapsed time."""
     start, last_error = time.perf_counter(), None
     for attempt in range(3):
         try:
@@ -805,6 +710,9 @@ def ask_model(client, system, prompt, cfg):
             if attempt < 2:
                 time.sleep(2 ** attempt)
     raise RuntimeError(f'Hosted-model request failed after retries: {last_error}')
+
+
+# Agent prompts and policies
 
 
 _REACT_EXAMPLE = (
@@ -876,6 +784,7 @@ def agent_prompt_instructions(mode):
 
 
 def _agent_system(mode):
+    """Build the system prompt for the selected agent policy."""
     instructions = agent_prompt_instructions(mode)
     if mode == 'Reason-only':
         return instructions
@@ -884,10 +793,12 @@ def _agent_system(mode):
 
 
 def _interactive_history(goal, observation):
+    """Start the model's session history with the request and first store observation."""
     return f"Instruction: {goal['instruction']}\nObservation: {observation}"
 
 
 def _reason_candidate_prompt(goal, env):
+    """Show Reason-only the current search results and their available options."""
     candidates = [
         {
             'asin': item['id'], 'title': item['title'], 'price': item['price_text'],
@@ -963,6 +874,7 @@ def model_episode(goal, mode, client, cfg, products):
             usage_seen = False
         else:
             total_tokens += used
+        # The model supplies text. The simulator executes the parsed command.
         thought, action = parse_thought_and_action(raw)
         if action:
             obs, _, done, info = env.step(action)
@@ -989,6 +901,9 @@ def model_episode(goal, mode, client, cfg, products):
         env, mode, goal, status, trace,
         seconds=seconds, tokens=total_tokens if usage_seen else None,
     )
+
+
+# Evaluation and results
 
 
 def run_model_policies(goals, products, methods, client, cfg, *, task_set=None):
@@ -1040,6 +955,7 @@ def run_webshop_comparison(task_sets, products, methods, client, cfg):
         run_model_policies(goals, products, methods, client, cfg, task_set=label).assign(task_set=label)
         for label, goals in task_sets.items()
     ], ignore_index=True)
+    # Count every attempt, then calculate shopping scores from completed API calls.
     attempts = results.assign(api_error=results['status'].eq('api_error'))
     coverage = attempts.groupby(['task_set', 'method'], sort=False).agg(
         episodes=('id', 'size'), api_errors=('api_error', 'sum'),
@@ -1061,6 +977,38 @@ def run_hosted_webshop_comparison(task_sets, products, methods, provider, cfg):
         raise ValueError('Set MODEL_NAME in the experiment settings cell.')
     client = build_client(provider)
     return run_webshop_comparison(task_sets, products, methods, client, cfg)
+
+
+def run_and_display_evaluation(
+    task_sets, products, methods, provider, cfg, *, enabled, show_traces=False,
+):
+    """Run the requested evaluation and display its summary and optional traces."""
+    if not enabled:
+        print('The live development example is off.' if show_traces else 'Held-out evaluation is off.')
+        return None, None
+
+    episodes, summary = run_hosted_webshop_comparison(task_sets, products, methods, provider, cfg)
+    display_light_table(summary.round(3))
+    if show_traces:
+        for episode in episodes.to_dict('records'):
+            print(format_trace(episode, max_obs_chars=220), end='\n\n')
+    return episodes, summary
+
+
+def display_held_out_results(agent_summaries):
+    """Combine available summaries and report which agent cells are still pending."""
+    available = [summary for summary in agent_summaries.values() if summary is not None]
+    if not available:
+        print('No held-out results yet. Enable RUN_LIVE_EVALUATION and run an agent’s evaluation cell.')
+        return pd.DataFrame()
+
+    results = pd.concat(available, ignore_index=True)
+    results['method'] = results['method'].replace({'Act': 'Act-only'})
+    display_light_table(results.round(3))
+    pending = [name for name, summary in agent_summaries.items() if summary is None]
+    if pending:
+        print('Awaiting results for ' + ', '.join(pending) + '.')
+    return results
 
 
 def format_trace(row, max_obs_chars=240):
