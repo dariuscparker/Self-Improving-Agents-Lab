@@ -7,20 +7,23 @@ import nbformat
 from nbclient import NotebookClient
 
 MODULE = Path(__file__).resolve().parents[1]
-NOTEBOOKS = (
-    "03_react/03_react_webshop_eda.ipynb",
-    "03_react/03_react_webshop_exp.ipynb",
-)
+ROOT = MODULE.parents[1]
+REACT = MODULE.relative_to(ROOT) / "03_react"
+LOCAL_NOTEBOOK = "03_react_webshop_exp_local_model.ipynb"
+GEMINI_NOTEBOOK = "03_react_webshop_exp.ipynb"
+NOTEBOOKS = (REACT / "03_react_webshop_eda.ipynb", REACT / LOCAL_NOTEBOOK, Path(GEMINI_NOTEBOOK))
 
 
 def run():
-    """Execute both WebShop notebooks in temporary copies with model calls disabled."""
+    """Execute temporary notebook copies using cached or public data and saved results."""
     with TemporaryDirectory() as directory:
         copy = Path(directory) / "study"
-        # Keep local credentials and generated results outside the test copy.
-        shutil.copytree(MODULE, copy, ignore=shutil.ignore_patterns(
-            "__pycache__", ".ipynb_checkpoints", ".env", "outputs", "results", "react_webshop_results",
+        # Copy the published exports while excluding private checkpoints and credentials.
+        shutil.copytree(MODULE, copy / MODULE.relative_to(ROOT), ignore=shutil.ignore_patterns(
+            "__pycache__", ".ipynb_checkpoints", ".env", "outputs", "react_webshop_results",
         ))
+        shutil.copy2(ROOT / GEMINI_NOTEBOOK, copy / GEMINI_NOTEBOOK)
+
         for filename in NOTEBOOKS:
             path = copy / filename
             notebook = nbformat.read(path, as_version=4)
@@ -28,13 +31,15 @@ def run():
             for cell in notebook.cells:
                 if cell.cell_type != "code":
                     continue
-                # Use the test environment's dependencies and skip hosted evaluations.
-                if cell.source.startswith("%pip"):
-                    cell.source = "# Dependencies installed in the test environment."
-                if cell.id == "experiment-settings" and path.name == "03_react_webshop_exp.ipynb":
-                    cell.source = cell.source.replace("RUN_LIVE_DEMO = True", "RUN_LIVE_DEMO = False")
-                    cell.source = cell.source.replace("RUN_LIVE_EVALUATION = True", "RUN_LIVE_EVALUATION = False")
-                compile(cell.source, filename, "exec")
+                # Check notebook wiring without starting the local model.
+                if path.name == LOCAL_NOTEBOOK and cell.id == "experiment-setup":
+                    cell.source += "\nexperiment.session.saved_only = True"
+                compile(cell.source, str(filename), "exec")
+            if path.name == GEMINI_NOTEBOOK:
+                notebook.cells.append(nbformat.v4.new_code_cell(
+                    "assert len(experiment.episodes) == 3\n"
+                    "assert all(len(rows) == 25 for rows in experiment.episodes.values())"
+                ))
             NotebookClient(
                 notebook, timeout=120, kernel_name="python3",
                 resources={"metadata": {"path": str(path.parent)}},

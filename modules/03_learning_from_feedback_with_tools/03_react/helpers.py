@@ -7,14 +7,13 @@ import os
 from pathlib import Path
 from random import Random
 import re
-import sys
 from tempfile import NamedTemporaryFile
 import time
 
 import pandas as pd
 import requests
 
-from webshopenv import WebShopEnv, extract_price_limit, query_from_instruction, words
+from webshopenv import WebShopEnv, extract_price_limit, query_from_instruction
 
 WEBSHOP_BASE_URL = (
     'https://huggingface.co/datasets/'
@@ -26,30 +25,9 @@ WEBSHOP_FILES = (
     'items_human_ins.json',
 )
 
-_NOTEBOOK_HELPERS = {
-    'eda': {
-        'check_option_alignment', 'compute_dataset_alignment', 'connect_webshop_data',
-        'display_light_table', 'download_webshop_data', 'load_webshop_raw', 'parse_price',
-        'plot_catalog_overview', 'print_instruction_summary', 'summarize_catalog_quality',
-    },
-    'exp': {
-        'WebShopEnv', 'build_goals', 'build_synthetic_goals', 'display_light_table',
-        'display_held_out_results', 'display_task_counts', 'preview_synthetic_requests',
-        'format_agent_prompt', 'load_webshop_experiment_data', 'normalize_products',
-        'plot_searchable_catalog', 'prepare_experiment_task_sets', 'query_from_instruction',
-        'run_and_display_evaluation', 'run_practice_checkout',
-    },
-}
+WEBSHOP_SEED = 233
 
 # Notebook setup and dataset loading
-
-
-def prepare_webshop_notebook(kind, module):
-    """Check the selected notebook's helper functions and register the loaded module."""
-    missing = _NOTEBOOK_HELPERS[kind] - vars(module).keys()
-    if missing:
-        raise ImportError(f'WebShop {kind} needs these helper functions: {", ".join(sorted(missing))}.')
-    sys.modules['helpers'] = module
 
 
 def _webshop_data_dir(data_dir):
@@ -231,9 +209,7 @@ def build_goals(products, raw_instructions, raw_attributes=None, max_goals=None,
         entry = next((e for e in entries if isinstance(e, dict) and str(e.get('instruction', '')).strip()), None)
         if not entry:
             continue
-        target_attrs = entry.get('instruction_attributes') or entry.get('attributes') or []
-        if not target_attrs and isinstance(raw_attributes.get(asin), dict):
-            target_attrs = raw_attributes[asin].get('attributes', [])
+        target_attrs = entry.get('instruction_attributes') or []
         instruction = re.sub(r'\s+', ' ', str(entry['instruction'])).strip()
         option_labels = entry
         if requested_options_only:
@@ -282,6 +258,15 @@ def build_synthetic_goals(products, raw_attributes, seed):
                 'source': 'synthetic',
             })
     return goals
+
+
+def prepare_webshop_pool(products, attributes, *, seed=WEBSHOP_SEED):
+    """Prepare the same searchable listings and synthetic requests for both notebooks."""
+    if isinstance(products, pd.DataFrame):
+        # Recover source records from the EDA frame without stringifying missing fields.
+        products = products.astype(object).where(products.notna(), None).to_dict('records')
+    catalog = normalize_products(products, attributes)
+    return catalog, build_synthetic_goals(catalog, attributes, seed)
 
 
 def split_synthetic_goals(goals, development_count, evaluation_count, seed):
@@ -345,14 +330,28 @@ def connect_webshop_data(products, attributes, matched_instructions):
 def build_matched_human_frame(products, attributes, instructions):
     """Join every human request with a reference product in the small catalog."""
     catalog = pd.DataFrame(products)
-    metadata = pd.DataFrame.from_dict(attributes, orient='index').rename_axis('asin').reset_index()
-    requests_frame = pd.DataFrame([
+    metadata = product_attributes_frame(attributes)
+    matched = match_catalog_requests(flatten_human_requests(instructions), catalog)
+    return connect_webshop_data(catalog, metadata, matched)
+
+
+def product_attributes_frame(attributes):
+    """Turn attribute records keyed by product ID into rows with an ASIN column."""
+    return pd.DataFrame.from_dict(attributes, orient='index').rename_axis('asin').reset_index()
+
+
+def flatten_human_requests(instructions):
+    """Make one row per human request and retain its reference product ID."""
+    return pd.DataFrame([
         {'asin': asin, **record}
         for asin, records in instructions.items()
         for record in records
     ])
-    matched = requests_frame.loc[requests_frame['asin'].isin(catalog['asin'])].copy()
-    return connect_webshop_data(catalog, metadata, matched)
+
+
+def match_catalog_requests(requests_frame, catalog):
+    """Keep human requests whose reference products are in the catalog."""
+    return requests_frame.loc[requests_frame['asin'].isin(catalog['asin'])].copy()
 
 
 def load_webshop_experiment_data(data_dir=None):
@@ -364,7 +363,7 @@ def load_webshop_experiment_data(data_dir=None):
 
 def summarize_catalog_quality(products, attributes, parsed_prices):
     """Count populated catalog fields and express each count as a percentage."""
-    has_range = products['pricing'].fillna('').astype(str).str.contains('-')
+    has_multiple_prices = products['pricing'].fillna('').astype(str).str.count(_PRICE_RE).gt(1)
     has_description = products['full_description'].fillna('').astype(str).str.strip().ne('')
     has_options = products['customization_options'].map(lambda value: isinstance(value, dict) and bool(value))
     has_attributes = attributes['attributes'].map(lambda value: isinstance(value, list) and bool(value))
@@ -372,7 +371,7 @@ def summarize_catalog_quality(products, attributes, parsed_prices):
     metrics = [
         ('Unique product ASINs', products['asin'].nunique(), catalog_size),
         ('Products with parseable price', parsed_prices.notna().sum(), catalog_size),
-        ('Products with price range string', has_range.sum(), catalog_size),
+        ('Products with multiple dollar amounts', has_multiple_prices.sum(), catalog_size),
         ('Products with full_description', has_description.sum(), catalog_size),
         ('Products with customization_options', has_options.sum(), catalog_size),
         ('Catalog ASINs with non-empty attributes', has_attributes.sum(), len(attributes)),
@@ -387,7 +386,9 @@ def print_instruction_summary(connected):
     """Print instruction coverage, request lengths, and the number with options."""
     per_asin = connected.groupby('asin').size()
     word_counts = connected['instruction'].astype(str).str.split().str.len()
-    has_options = connected['options'].map(lambda value: isinstance(value, list) and bool(value))
+    has_options = connected['instruction_options'].map(
+        lambda values: isinstance(values, list) and any(str(value or '').strip() for value in values)
+    )
     print(
         f'Matched instructions per ASIN (min / median / max): '
         f'{per_asin.min()} / {per_asin.median():.1f} / {per_asin.max()}'
@@ -396,7 +397,7 @@ def print_instruction_summary(connected):
         f'Instruction word count (min / median / max): '
         f'{word_counts.min()} / {word_counts.median():.1f} / {word_counts.max()}'
     )
-    print(f'Matched instructions specifying product options: {has_options.sum()}/{len(connected)}')
+    print(f'Matched instructions specifying shopper-requested options: {has_options.sum()}/{len(connected)}')
 
 
 # Notebook displays
@@ -519,33 +520,19 @@ def plot_searchable_catalog(products):
 # Catalog option checks
 
 
-def _listed_option_values(raw_options):
-    """Extract lowercase values from the catalog's list-valued option fields."""
-    values = set()
-    if not isinstance(raw_options, dict):
-        return values
-    for options in raw_options.values():
-        if not isinstance(options, list):
-            continue
-        for item in options:
-            value = item
-            if isinstance(item, dict):
-                value = item.get('value') or item.get('name') or item.get('label')
-            if value:
-                values.add(str(value).strip().lower())
-    return values
-
-
 def check_option_alignment(connected):
     """Check whether each requested option value appears on its reference product."""
     checks = []
     for asin, requested, customization in connected[
-        ['asin', 'options', 'customization_options']
+        ['asin', 'instruction_options', 'customization_options']
     ].itertuples(index=False, name=None):
-        if not isinstance(requested, list) or not requested:
+        requested_values = [
+            str(option or '').strip().casefold() for option in requested
+            if str(option or '').strip()
+        ] if isinstance(requested, list) else []
+        if not requested_values:
             continue
-        available = _listed_option_values(customization)
-        requested_values = [option.split(':', 1)[-1].strip().lower() for option in requested]
+        available = {value.casefold() for values in parse_customization_options(customization).values() for value in values}
         checks.append({
             'asin': asin,
             'requested_options': requested,
@@ -611,6 +598,7 @@ def _episode_summary(env, method, goal, status, trace, seconds=0.0, tokens=None)
 
 
 _ACTION_RE = re.compile(r'(?im)^\s*Action(?:\s+\d+)?\s*:\s*(search|click)\[(.*?)\]\s*$')
+_ACTION_LINE_RE = re.compile(r'(?im)^[ \t]*Action(?:[ \t]+\d+)?[ \t]*:')
 _THOUGHT_RE = re.compile(r'(?im)^\s*Thought(?:\s+\d+)?\s*:\s*(.+)$')
 
 
@@ -620,7 +608,9 @@ def parse_thought_and_action(raw):
     thought_m = _THOUGHT_RE.search(text)
     action_m = _ACTION_RE.search(text)
     thought = thought_m.group(1).strip() if thought_m else None
-    action = f'{action_m.group(1).lower()}[{action_m.group(2).strip()}]' if action_m else None
+    action = None
+    if action_m and len(_ACTION_LINE_RE.findall(text)) == 1:
+        action = f'{action_m.group(1).lower()}[{action_m.group(2).strip()}]'
     return thought, action
 
 
@@ -684,12 +674,22 @@ def build_client(provider='groq'):
         'groq': 'https://api.groq.com/openai/v1',
         'gemini': 'https://generativelanguage.googleapis.com/v1beta/openai/',
     }.get(provider)
-    return OpenAI(api_key=key, base_url=base_url, timeout=45.0)
+    return OpenAI(api_key=key, base_url=base_url, timeout=45.0, max_retries=0)
+
+
+class HostedModelError(RuntimeError):
+    """A hosted request failed after the allowed retries."""
+
+    def __init__(self, message, *, stop_run=False):
+        super().__init__(message)
+        self.stop_run = stop_run
 
 
 def ask_model(client, system, prompt, cfg):
     """Send a chat request and return the response text, token count, and elapsed time."""
-    start, last_error = time.perf_counter(), None
+    from openai import APIConnectionError, APIStatusError
+
+    start = time.perf_counter()
     for attempt in range(3):
         try:
             response = client.chat.completions.create(
@@ -705,11 +705,20 @@ def ask_model(client, system, prompt, cfg):
             used = getattr(usage, 'total_tokens', None) if usage else None
             text = (response.choices[0].message.content or '').strip()
             return text, used, time.perf_counter() - start
-        except Exception as error:
-            last_error = error
-            if attempt < 2:
-                time.sleep(2 ** attempt)
-    raise RuntimeError(f'Hosted-model request failed after retries: {last_error}')
+        except (APIConnectionError, APIStatusError) as error:
+            status = getattr(error, 'status_code', None)
+            daily_quota = status == 429 and any(
+                marker in str(error).lower() for marker in ('perday', 'per day', 'daily')
+            )
+            retryable = not daily_quota and (status is None or status in (408, 409, 429) or status >= 500)
+            if not retryable or attempt == 2:
+                message = f'HTTP {status}' if status is not None else type(error).__name__
+                if daily_quota:
+                    message += ' (daily quota)'
+                raise HostedModelError(message, stop_run=daily_quota or status in (401, 403, 404)) from error
+            retry_after = getattr(getattr(error, 'response', None), 'headers', {}).get('retry-after', '')
+            delay = float(retry_after) if retry_after.replace('.', '', 1).isdigit() else 2 ** attempt
+            time.sleep(min(60, max(1, delay)))
 
 
 # Agent prompts and policies
@@ -856,6 +865,21 @@ def reason_only_episode(goal, client, cfg, products):
     return _episode_summary(env, method, goal, status, env.history, seconds, tokens)
 
 
+def shorten_observation(observation, limit):
+    """Shorten listing descriptions while preserving search results and action labels."""
+    excess = len(observation) - limit
+    if excess <= 0:
+        return observation
+    lines = observation.split('\n')
+    for index, line in enumerate(lines):
+        if line.startswith('Description: '):
+            prefix = 'Description: '
+            keep = max(len(prefix), len(line) - excess - 3)
+            lines[index] = line[:keep] + '...'
+            break
+    return '\n'.join(lines)
+
+
 def model_episode(goal, mode, client, cfg, products):
     """Run one live-model episode on `WebShopEnv`."""
     if mode == 'Reason-only':
@@ -884,7 +908,7 @@ def model_episode(goal, mode, client, cfg, products):
             done, valid = False, False
             env.invalid += 1
             env.steps += 1
-        obs = obs[:cfg['observation_chars']]
+        obs = shorten_observation(obs, cfg['observation_chars'])
         trace.append({
             'step': step,
             'thought': thought,
@@ -918,7 +942,7 @@ def run_model_policies(goals, products, methods, client, cfg, *, task_set=None):
             print(f"{prefix}{label} | Starting {index}/{total} ({goal['id']})", flush=True)
             try:
                 rows.append(model_episode(goal, method, client, cfg, products))
-            except Exception as error:
+            except HostedModelError as error:
                 print('  MODEL ERROR:', error, flush=True)
                 rows.append({
                     'id': goal['id'],
@@ -937,10 +961,13 @@ def run_model_policies(goals, products, methods, client, cfg, *, task_set=None):
 
 def summarize(results):
     """Aggregate accuracy, WebShop reward, steps, invalid actions, tokens, and latency."""
-    valid = results[results['status'] != 'api_error']
+    valid = results.loc[results['status'] != 'api_error'].assign(
+        full_reward=lambda rows: rows['reward'].eq(1.0),
+    )
     return valid.groupby('method', as_index=False, sort=False).agg(
         n=('reward', 'count'),
         exact_match_rate=('exact_match', 'mean'),
+        full_reward_success_rate=('full_reward', 'mean'),
         avg_webshop_reward=('reward', 'mean'),
         avg_steps=('steps', 'mean'),
         avg_invalid_actions=('invalid_actions', 'mean'),
@@ -1033,14 +1060,3 @@ def format_trace(row, max_obs_chars=240):
         if step.get('model_choice'):
             lines.append(f"  Model choice: {step['model_choice']}")
     return '\n'.join(lines)
-
-
-def save_results(results, folder='react_webshop_results'):
-    """Persist per-episode metrics (`scores.csv`) and full traces (`trajectories.jsonl`)."""
-    output = Path(folder)
-    output.mkdir(exist_ok=True, parents=True)
-    results.drop(columns=['trace'], errors='ignore').to_csv(output / 'scores.csv', index=False)
-    with (output / 'trajectories.jsonl').open('w', encoding='utf8') as stream:
-        for item in results.to_dict('records'):
-            stream.write(json.dumps(item, default=str, ensure_ascii=False) + '\n')
-    return output
