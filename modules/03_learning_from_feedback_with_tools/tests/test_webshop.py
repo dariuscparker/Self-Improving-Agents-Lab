@@ -1,4 +1,6 @@
 """Verify WebShop scoring, protocol parsing, and checkpoint behavior offline."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -146,6 +148,43 @@ class WebShopTests(unittest.TestCase):
                                      output=restarted.run_dir, **options)
             self.assertEqual(results.read_saved_episodes(restarted.run_dir)['id'].tolist(), ['one', 'two'])
             self.assertEqual(attempts, ['one', 'two', 'two'])
+
+    def test_local_startup_timeout_allows_progress_but_bounds_stalls(self):
+        """A progressing server gets more time while silent or exited servers report a clear error."""
+        for label, log_updates, ready_after, exit_code, expected in (
+            ('quiet', (), None, None, 'no new startup log output for 8 minutes'),
+            ('progressing', (400,), 600, None, None),
+            ('total timeout', (400, 800), None, None, 'still loading after 15 minutes'),
+            ('exited', (), None, -9, 'exited with code -9'),
+        ):
+            with self.subTest(label=label), TemporaryDirectory() as directory:
+                log = Path(directory) / 'server.log'
+                log.write_text('loading weights\n', encoding='utf-8')
+                process = MagicMock()
+                process.poll.return_value = exit_code
+                session = MagicMock()
+                session.__enter__.return_value = session
+                now = 0
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+                    if now in log_updates:
+                        with log.open('a', encoding='utf-8') as stream:
+                            stream.write(f'loaded another layer at {now}s\n')
+
+                session.get.side_effect = lambda *_args, **_kwargs: SimpleNamespace(
+                    status_code=200 if ready_after is not None and now >= ready_after else 503,
+                )
+                with patch.object(results.requests, 'Session', return_value=session), \
+                        patch.object(results.time, 'monotonic', side_effect=lambda: now), \
+                        patch.object(results.time, 'sleep', side_effect=sleep), redirect_stdout(StringIO()):
+                    if expected:
+                        with self.assertRaisesRegex(RuntimeError, expected):
+                            results._wait_for_local_server(process, 'http://127.0.0.1:8080', log)
+                    else:
+                        results._wait_for_local_server(process, 'http://127.0.0.1:8080', log)
+                        self.assertEqual(now, ready_after)
 
     def test_saved_coverage_keeps_missing_and_errored_requests_separate(self):
         """An unattempted request and a provider error contribute no score."""

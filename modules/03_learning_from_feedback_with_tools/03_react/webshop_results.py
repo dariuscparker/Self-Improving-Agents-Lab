@@ -266,11 +266,43 @@ def _rate_limit_delay(retry_after):
     return RATE_LIMIT_COOLDOWN
 
 
-def _evaluate_batch(batch, pool, client, config, catalog, progress):
+def _notebook_progress():
+    """Return a live progress display in a notebook and use console logs elsewhere."""
+    try:
+        from IPython import get_ipython
+        from IPython.display import HTML, display
+    except ImportError:
+        return None
+
+    if getattr(get_ipython(), 'kernel', None) is None:
+        return None
+
+    handle = None
+
+    def update(label, scored, total, status):
+        """Update a single light-theme bar for the current agent."""
+        nonlocal handle
+        result = HTML(
+            '<div style="background:#f5f8fc;color:#182536;border:1px solid #c7d3e1;'
+            'border-radius:8px;padding:10px 12px;max-width:560px">'
+            f'<strong>{escape(label)} · {scored}/{total} scored</strong><br>'
+            f'<progress style="width:100%;accent-color:#197477" value="{scored}" max="{max(total, 1)}" '
+            f'aria-label="{escape(label)} evaluation progress"></progress>'
+            f'<div>{escape(status)}</div></div>'
+        )
+        if handle is None:
+            handle = display(result, display_id=True)
+        else:
+            handle.update(result)
+
+    return update
+
+
+def _evaluate_batch(batch, pool, client, config, catalog, report):
     """Run one batch and yield completed episodes as they become available."""
     pending = {}
     for index, (split, method, goal) in batch:
-        print(f"{progress(method)} | Starting {goal['id']} ({split})", flush=True)
+        report(method, f"Starting {goal['id']} ({split})")
         args = (goal, method, client, config, catalog)
         if pool is None:
             episode, stop_run = _run_episode(*args)
@@ -322,15 +354,21 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
             if index in existing and existing[index]['status'] != 'api_error'
         )
 
-        def progress(method):
+        notebook_progress = _notebook_progress() if len(methods) == 1 else None
+
+        def report(method, message):
+            """Publish progress from the same counters used by the checkpoint."""
             label = 'Act-only' if method == 'Act' else method
-            return f'{label} | {scored[method]}/{totals[method]} scored'
+            count, total = scored[method], totals[method]
+            print(f'{label} | {count}/{total} scored | {message}', flush=True)
+            if notebook_progress is not None:
+                notebook_progress(label, count, total, message)
 
         if provider == 'local':
             print(f'Local checkpoint at {checkpoint}', flush=True)
         for method in methods:
             remaining_count = totals[method] - scored[method]
-            print(f'{progress(method)} | {remaining_count} remaining ({provider})', flush=True)
+            report(method, f'{remaining_count} remaining ({provider})')
 
         remaining = [(index, job) for index, job in selected
                      if index not in existing or existing[index]['status'] == 'api_error']
@@ -338,6 +376,8 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
             _export(connection, output, manifest)
             return
 
+        if notebook_progress is not None and provider == 'local':
+            report(methods[0], 'Preparing the local model')
         if client_factory is None:
             client = _hosted_client(provider, minimum_interval)
         else:
@@ -352,7 +392,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
                     hard_failure = False
                     quota_exhausted = False
                     rate_limited = 0
-                    for index, split, episode, stop_run in _evaluate_batch(batch, pool, client, config, catalog, progress):
+                    for index, split, episode, stop_run in _evaluate_batch(batch, pool, client, config, catalog, report):
                         episode['task_set'] = split
                         connection.execute(
                             'INSERT OR REPLACE INTO episodes VALUES (?, ?)',
@@ -366,7 +406,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
                             scored[episode['method']] += 1
                         rate_limited += note.startswith('HTTP 429')
                         quota_exhausted |= stop_run and note.startswith('HTTP 429')
-                        print(f"{progress(episode['method'])} | {episode['id']} ({split}) | {note}", flush=True)
+                        report(episode['method'], f"{episode['id']} ({split}) | {note}")
                     rate_limited_batches = rate_limited_batches + 1 if rate_limited == len(batch) else 0
                     if offset == 0 or offset % (workers * 10) == 0:
                         _export(connection, output, manifest)
@@ -551,6 +591,8 @@ LLAMA_CPP_CUDA_ASSETS = {
         'b8fd3ce0bf1a3f437bcd2b2df81e635828d58f3c9f0606faddbe813d56589590',
 }
 STARTUP_PROGRESS_INTERVAL = 30
+LOCAL_SERVER_STARTUP_TIMEOUT = 15 * 60
+LOCAL_SERVER_NO_LOG_TIMEOUT = 8 * 60
 
 
 def local_model_config(model_url, context_size=8192):
@@ -728,6 +770,50 @@ def _cuda_server(workspace, architecture):
     return executable, None
 
 
+def _wait_for_local_server(process, base_url, log):
+    """Wait for Qwen to load, with a progress message and a specific failure reason."""
+    started = time.monotonic()
+    deadline = started + LOCAL_SERVER_STARTUP_TIMEOUT
+    next_update = started + STARTUP_PROGRESS_INTERVAL
+    last_log_update = started
+    log_size = log.stat().st_size
+    # The health endpoint is on loopback, so remote proxy settings must stay out of this check.
+    with requests.Session() as session:
+        session.trust_env = False
+        while process.poll() is None:
+            try:
+                if session.get(f'{base_url}/health', timeout=2).status_code == 200:
+                    print('Qwen is ready to score requests.', flush=True)
+                    return
+            except requests.RequestException:
+                pass
+
+            now = time.monotonic()
+            # New log output extends the quiet period, up to the overall startup limit.
+            current_size = log.stat().st_size
+            if current_size != log_size:
+                log_size = current_size
+                last_log_update = now
+            if now >= deadline or now - last_log_update >= LOCAL_SERVER_NO_LOG_TIMEOUT:
+                break
+            if now >= next_update:
+                latest = _build_log_tail(log, 1)
+                detail = f' | {latest[0][:180]}' if latest else ''
+                print(f'Loading Qwen on the GPU | {int(now - started)}s elapsed{detail}', flush=True)
+                next_update = now + STARTUP_PROGRESS_INTERVAL
+            time.sleep(1)
+
+    code = process.poll()
+    if code is not None:
+        reason = f'The llama.cpp server exited with code {code} while loading Qwen.'
+    elif time.monotonic() >= deadline:
+        reason = f'Qwen was still loading after {LOCAL_SERVER_STARTUP_TIMEOUT // 60} minutes.'
+    else:
+        reason = f'Qwen produced no new startup log output for {LOCAL_SERVER_NO_LOG_TIMEOUT // 60} minutes.'
+    tail = '\n'.join(_build_log_tail(log, 40))
+    raise RuntimeError(f'{reason} See {log}.\n{tail}')
+
+
 class LocalWebShopModel:
     """Serve the pinned Qwen weights on the GPU assigned to the notebook."""
 
@@ -777,27 +863,16 @@ class LocalWebShopModel:
         command = [str(executable), '--model', weights, '--alias', self.config['model'],
                    '--host', '127.0.0.1', '--port', str(port), '--n-gpu-layers', 'all',
                    '--ctx-size', str(self.config['context_size']), '--parallel', '1',
-                   '--jinja', '--chat-template-kwargs', json.dumps({
-                       'enable_thinking': self.config['enable_thinking'],
-                   }), '--no-context-shift']
+                   # Start serving as soon as weights are loaded. The first request initializes GPU kernels.
+                   '--jinja', '--reasoning', 'on' if self.config['enable_thinking'] else 'off',
+                   '--no-warmup', '--no-context-shift']
         with log.open('w', encoding='utf-8') as stream:
             self.process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, env=server_env)
         atexit.register(self.close)
         ready = False
         try:
-            deadline = time.monotonic() + 180
-            while self.process.poll() is None and time.monotonic() < deadline:
-                try:
-                    if requests.get(f'{self.base_url}/health', timeout=2).ok:
-                        ready = True
-                        print('Qwen is ready to score requests.', flush=True)
-                        break
-                except requests.RequestException:
-                    pass
-                time.sleep(1)
-            if not ready:
-                tail = '\n'.join(log.read_text(encoding='utf-8', errors='replace').splitlines()[-12:])
-                raise RuntimeError(f'Local Qwen did not start. See {log}.\n{tail}')
+            _wait_for_local_server(self.process, self.base_url, log)
+            ready = True
         finally:
             if not ready:
                 self.close()
