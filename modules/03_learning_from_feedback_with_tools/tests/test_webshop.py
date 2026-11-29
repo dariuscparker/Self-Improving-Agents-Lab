@@ -1,8 +1,10 @@
 """Verify WebShop scoring, protocol parsing, and checkpoint behavior offline."""
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import current_thread
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -109,6 +111,41 @@ class WebShopTests(unittest.TestCase):
                 self.assertEqual(attempt.call_args.args[1], 'ReAct')
             self.assertEqual(results.read_saved_episodes(path)['status'].tolist(), ['finished'] * 3)
             self.assertEqual(json.loads((path / 'manifest.json').read_text())['api_errors'], 0)
+
+    def test_local_checkpoint_resumes_after_interrupt(self):
+        """An interrupted notebook retries the in-flight request and retains prior scores."""
+        tasks = {'Synthetic held-out': [{'id': name} for name in ('one', 'two')]}
+        manifest = {'methods': list(results.METHODS), 'task_ids': {'Synthetic held-out': ['one', 'two']}}
+        attempts = []
+        kernel_thread = current_thread()
+
+        config = results.local_model_config("https://huggingface.co/example/weights/resolve/main/model.gguf")
+
+        def episode(goal, method, client, config, catalog):
+            self.assertIs(current_thread(), kernel_thread)
+            attempts.append(goal['id'])
+            if attempts == ['one', 'two']:
+                raise KeyboardInterrupt
+            return {'id': goal['id'], 'method': method, 'status': 'finished'}, False
+
+        with TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {'WEBSHOP_CHECKPOINT_DIR': directory}), \
+                patch.object(results, 'run_manifest', return_value=manifest), \
+                patch.object(results, '_run_episode', side_effect=episode):
+            first = results.LocalWebShopModel.for_evaluation(tasks, config)
+            options = dict(workers=1, methods=['ReAct'], provider='local', client_factory=MagicMock())
+            with self.assertRaises(KeyboardInterrupt):
+                results.run_checkpointed(tasks, [], checkpoint=first.run_dir / 'checkpoint.sqlite3',
+                                         output=first.run_dir, **options)
+            self.assertEqual(results.read_saved_episodes(first.run_dir)['id'].tolist(), ['one'])
+
+            restarted = results.LocalWebShopModel.for_evaluation(tasks, config)
+            self.assertEqual(restarted.run_dir, first.run_dir)
+            self.assertEqual(restarted.run_dir.parent, Path(directory).resolve())
+            results.run_checkpointed(tasks, [], checkpoint=restarted.run_dir / 'checkpoint.sqlite3',
+                                     output=restarted.run_dir, **options)
+            self.assertEqual(results.read_saved_episodes(restarted.run_dir)['id'].tolist(), ['one', 'two'])
+            self.assertEqual(attempts, ['one', 'two', 'two'])
 
     def test_saved_coverage_keeps_missing_and_errored_requests_separate(self):
         """An unattempted request and a provider error contribute no score."""

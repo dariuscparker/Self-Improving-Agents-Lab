@@ -1,6 +1,7 @@
 """Run, checkpoint, and load the WebShop experiment results."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stdout
 import argparse
 import atexit
 from email.utils import parsedate_to_datetime
@@ -12,15 +13,20 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 from random import Random
+import re
+import signal
 import socket
 import sqlite3
 import subprocess
-from tempfile import gettempdir
+import tarfile
+from tempfile import TemporaryDirectory, gettempdir
 from textwrap import shorten
 from threading import Lock
 import time
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pandas as pd
 import requests
@@ -260,6 +266,23 @@ def _rate_limit_delay(retry_after):
     return RATE_LIMIT_COOLDOWN
 
 
+def _evaluate_batch(batch, pool, client, config, catalog, progress):
+    """Run one batch and yield completed episodes as they become available."""
+    pending = {}
+    for index, (split, method, goal) in batch:
+        print(f"{progress(method)} | Starting {goal['id']} ({split})", flush=True)
+        args = (goal, method, client, config, catalog)
+        if pool is None:
+            episode, stop_run = _run_episode(*args)
+            yield index, split, episode, stop_run
+        else:
+            pending[pool.submit(_run_episode, *args)] = (index, split)
+    for future in as_completed(pending):
+        index, split = pending[future]
+        episode, stop_run = future.result()
+        yield index, split, episode, stop_run
+
+
 def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
                      minimum_interval=REQUEST_INTERVAL, provider=PROVIDER, config=CONFIG,
                      selected_task_sets=None, methods=METHODS, client_factory=None):
@@ -292,8 +315,23 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
             raise ValueError('Selected requests must belong to the checkpoint task sets.')
         selected = [(index, job) for index, job in enumerate(jobs)
                     if job[1] in methods and job[2]['id'] in active_ids.get(job[0], ())]
-        scored = sum(index in existing and existing[index]['status'] != 'api_error' for index, _ in selected)
-        print(f'{provider} | Starting from {scored}/{len(selected)} scored episodes.', flush=True)
+        # Count progress per agent and include scores already saved in the checkpoint.
+        totals = Counter(method for _, (_, method, _) in selected)
+        scored = Counter(
+            method for index, (_, method, _) in selected
+            if index in existing and existing[index]['status'] != 'api_error'
+        )
+
+        def progress(method):
+            label = 'Act-only' if method == 'Act' else method
+            return f'{label} | {scored[method]}/{totals[method]} scored'
+
+        if provider == 'local':
+            print(f'Local checkpoint at {checkpoint}', flush=True)
+        for method in methods:
+            remaining_count = totals[method] - scored[method]
+            print(f'{progress(method)} | {remaining_count} remaining ({provider})', flush=True)
+
         remaining = [(index, job) for index, job in selected
                      if index not in existing or existing[index]['status'] == 'api_error']
         if not remaining:
@@ -305,20 +343,16 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
         else:
             client = client_factory()
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            # A one-worker notebook run stays on the kernel thread so Interrupt can stop an active call.
+            executor = ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()
+            with executor as pool:
                 rate_limited_batches = 0
                 for offset in range(0, len(remaining), workers):
                     batch = remaining[offset:offset + workers]
-                    pending = {
-                        pool.submit(_run_episode, goal, method, client, config, catalog): (index, split)
-                        for index, (split, method, goal) in batch
-                    }
                     hard_failure = False
                     quota_exhausted = False
                     rate_limited = 0
-                    for future in as_completed(pending):
-                        index, split = pending[future]
-                        episode, stop_run = future.result()
+                    for index, split, episode, stop_run in _evaluate_batch(batch, pool, client, config, catalog, progress):
                         episode['task_set'] = split
                         connection.execute(
                             'INSERT OR REPLACE INTO episodes VALUES (?, ?)',
@@ -328,10 +362,11 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
                         existing[index] = episode
                         hard_failure |= stop_run
                         note = episode.get('error', episode['status'])
-                        scored += episode['status'] != 'api_error'
+                        if episode['status'] != 'api_error':
+                            scored[episode['method']] += 1
                         rate_limited += note.startswith('HTTP 429')
                         quota_exhausted |= stop_run and note.startswith('HTTP 429')
-                        print(f"{scored}/{len(selected)} scored | {split} | {episode['method']} | {note}", flush=True)
+                        print(f"{progress(episode['method'])} | {episode['id']} ({split}) | {note}", flush=True)
                     rate_limited_batches = rate_limited_batches + 1 if rate_limited == len(batch) else 0
                     if offset == 0 or offset % (workers * 10) == 0:
                         _export(connection, output, manifest)
@@ -339,6 +374,9 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
                         raise ProviderQuotaExhausted(f'{provider} quota prevented more episodes.')
                     if hard_failure:
                         raise webshop.HostedModelError('Stopped on a provider error. Resume when access is restored.')
+        except KeyboardInterrupt:
+            print(f'Evaluation interrupted. Rerun to resume from {checkpoint}.', flush=True)
+            raise
         finally:
             client.close()
             _export(connection, output, manifest)
@@ -503,17 +541,29 @@ def show_evaluation(task_sets, catalog, methods, provider, config, *, live,
 
 # Local GPU inference
 
-LOCAL_MODEL_REPO = 'unsloth/Qwen3.6-27B-GGUF'
-LOCAL_MODEL_FILE = 'Qwen3.6-27B-Q3_K_S.gguf'
-LOCAL_MODEL_REVISION = '82d411acf4a06cfb8d9b073a5211bf410bfc29bf'
 LLAMA_CPP_VERSION = 'v1.1.0'
+# This binary release points to the same commit as v1.1.0.
+LLAMA_CPP_CUDA_RELEASE = 'b12774'
+LLAMA_CPP_CUDA_ASSETS = {
+    'llama-b12774-bin-ubuntu-cuda-12.8-x64.tar.gz':
+        '0b21de91989e04e7cca05a320b1c075046ce427b59256ba51038df61e52bd5fe',
+    'cudart-llama-b12774-bin-ubuntu-cuda-12.8-x64.tar.gz':
+        'b8fd3ce0bf1a3f437bcd2b2df81e635828d58f3c9f0606faddbe813d56589590',
+}
+STARTUP_PROGRESS_INTERVAL = 30
 
 
-def local_model_config(context_size=8192):
-    """Keep the shared agent limits while recording the pinned Qwen weights and GPU settings."""
+def local_model_config(model_url, context_size=8192):
+    """Read the exact Hugging Face weights selected in the notebook."""
+    url = urlsplit(model_url or '')
+    parts = url.path.strip('/').split('/')
+    if (url.scheme != 'https' or url.netloc != 'huggingface.co' or len(parts) != 5
+            or not all(parts) or parts[2] != 'resolve' or Path(parts[-1]).suffix != '.gguf'):
+        raise ValueError('Set LOCAL_MODEL_URL to a Hugging Face GGUF download URL with a revision.')
+    owner, repository, _, revision, filename = parts
     return {
-        **CONFIG, 'model': Path(LOCAL_MODEL_FILE).stem,
-        'model_repository': LOCAL_MODEL_REPO, 'model_revision': LOCAL_MODEL_REVISION,
+        **CONFIG, 'model': Path(filename).stem,
+        'model_repository': f'{owner}/{repository}', 'model_revision': revision,
         'context_size': context_size, 'llama_cpp': LLAMA_CPP_VERSION, 'device': 'cuda',
         'enable_thinking': False,
     }
@@ -539,23 +589,143 @@ def _cuda_architecture():
     return architecture
 
 
+def _build_log_tail(path, lines):
+    """Read the latest compiler messages for progress and errors."""
+    return [line.strip() for line in path.read_text(encoding='utf-8', errors='replace').splitlines() if line.strip()][-lines:]
+
+
+def _run_build_step(command, label, log_path):
+    """Keep notebook output active even when the compiler is working silently."""
+    print(f'{label} | Log at {log_path}', flush=True)
+    started = time.monotonic()
+    with log_path.open('w', encoding='utf-8') as output, subprocess.Popen(
+        command, stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+    ) as process:
+        try:
+            while True:
+                try:
+                    status = process.wait(timeout=STARTUP_PROGRESS_INTERVAL)
+                    break
+                except subprocess.TimeoutExpired:
+                    elapsed = int(time.monotonic() - started)
+                    latest = _build_log_tail(log_path, 1)
+                    detail = f' | {latest[0][:180]}' if latest else ''
+                    print(f'{label} | Still running after {elapsed}s{detail}', flush=True)
+        except KeyboardInterrupt:
+            # Stop the compiler and any children, leaving completed build files available for a retry.
+            for stop_signal in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(process.pid, stop_signal)
+                except ProcessLookupError:
+                    break
+                try:
+                    process.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            raise
+    if status != 0:
+        tail = '\n'.join(_build_log_tail(log_path, 12))
+        raise RuntimeError(f'{label} failed with exit code {status}. See {log_path}.\n{tail}')
+    print(f'{label} complete in {int(time.monotonic() - started)}s.', flush=True)
+
+
+def _download_cuda_asset(name, checksum, destination):
+    """Download and verify one official llama.cpp release archive."""
+    url = f'https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_CUDA_RELEASE}/{name}'
+    print(f'Downloading {name}', flush=True)
+    digest = hashlib.sha256()
+    downloaded = 0
+    next_update = time.monotonic() + STARTUP_PROGRESS_INTERVAL
+    with requests.get(url, stream=True, timeout=(15, 60)) as response, destination.open('wb') as archive:
+        response.raise_for_status()
+        for chunk in response.iter_content(chunk_size=1024 * 1024):
+            archive.write(chunk)
+            digest.update(chunk)
+            downloaded += len(chunk)
+            now = time.monotonic()
+            if now >= next_update:
+                print(f'{name} | {downloaded / 1e6:.0f} MB downloaded', flush=True)
+                next_update = now + STARTUP_PROGRESS_INTERVAL
+    if digest.hexdigest() != checksum:
+        raise ValueError(f'Checksum mismatch for {name}.')
+
+
+def _prebuilt_cuda_server(workspace):
+    """Cache the official, checksum-verified assets and check that the server can see a CUDA device."""
+    cache = workspace / f'llama-{LLAMA_CPP_CUDA_RELEASE}-cuda12'
+    if not cache.is_dir():
+        with TemporaryDirectory(prefix='llama-binary-', dir=workspace) as directory:
+            staging = Path(directory)
+            extracted = staging / 'extracted'
+            for name, checksum in LLAMA_CPP_CUDA_ASSETS.items():
+                archive = staging / name
+                _download_cuda_asset(name, checksum, archive)
+                kind = 'runtime' if name.startswith('cudart-') else 'server'
+                destination = extracted / kind
+                destination.mkdir(parents=True)
+                with tarfile.open(archive) as bundle:
+                    bundle.extractall(destination, filter='data')
+                archive.unlink()
+            extracted.rename(cache)
+
+    binaries = list((cache / 'server').rglob('llama-server'))
+    if len(binaries) != 1:
+        raise RuntimeError('The CUDA archive did not contain one llama-server executable.')
+    binary = binaries[0]
+    library_dirs = sorted({str(path.parent) for path in cache.rglob('lib*.so*') if path.is_file()})
+    env = os.environ.copy()
+    env['LD_LIBRARY_PATH'] = os.pathsep.join(filter(None, [
+        str(binary.parent), *library_dirs, env.get('LD_LIBRARY_PATH', ''),
+    ]))
+    probe = subprocess.run([str(binary), '--list-devices'], env=env, text=True, timeout=30,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if probe.returncode or not re.search(r'^\s*CUDA\d+:', probe.stdout, flags=re.MULTILINE):
+        details = '\n'.join(probe.stdout.splitlines()[-5:])
+        raise RuntimeError(f'The prebuilt server could not list a CUDA device.\n{details}')
+    print(f'Using the prebuilt llama.cpp CUDA server ({LLAMA_CPP_CUDA_RELEASE}).', flush=True)
+    return binary, env
+
+
 def _cuda_server(workspace, architecture):
-    """Build and cache the CUDA server for this GPU architecture."""
+    """Reuse a CUDA server, with compilation as a fallback."""
     source = workspace / f'llama.cpp-{LLAMA_CPP_VERSION}'
     build = source / f'build-cuda-{architecture}'
     executable = build / 'bin' / 'llama-server'
     if executable.is_file():
-        return executable
+        print(f'Using cached CUDA server at {executable}', flush=True)
+        return executable, None
+    if platform.system() == 'Linux' and platform.machine() == 'x86_64':
+        try:
+            return _prebuilt_cuda_server(workspace)
+        except (OSError, RuntimeError, ValueError, requests.RequestException, tarfile.TarError,
+                subprocess.SubprocessError) as error:
+            print(f'Prebuilt CUDA server unavailable. Falling back to a source build.\n{error}', flush=True)
+
+    from webshop_setup import install_missing_packages
+
+    install_missing_packages(cmake=True)
     if not source.is_dir():
-        subprocess.run(['git', 'clone', '--quiet', '--depth', '1', '--branch', LLAMA_CPP_VERSION,
-                        'https://github.com/ggml-org/llama.cpp.git', str(source)], check=True)
-    print('Building llama.cpp with CUDA. The first build can take several minutes.', flush=True)
-    subprocess.run(['cmake', '-S', str(source), '-B', str(build), '-DGGML_CUDA=ON',
-                    f'-DCMAKE_CUDA_ARCHITECTURES={architecture}', '-DLLAMA_CURL=OFF',
-                    '-DCMAKE_BUILD_TYPE=Release'], check=True)
-    subprocess.run(['cmake', '--build', str(build), '--config', 'Release', '--target', 'llama-server',
-                    '--parallel', str(min(os.cpu_count() or 2, 2))], check=True)
-    return executable
+        # Keep an interrupted clone from leaving an incomplete source checkout at the cache path.
+        with TemporaryDirectory(prefix='llama-source-', dir=workspace) as directory:
+            checkout = Path(directory) / 'source'
+            _run_build_step(
+                ['git', 'clone', '--depth', '1', '--branch', LLAMA_CPP_VERSION,
+                 'https://github.com/ggml-org/llama.cpp.git', str(checkout)],
+                'Fetching llama.cpp source', workspace / 'llama-clone.log',
+            )
+            checkout.rename(source)
+    _run_build_step(
+        ['cmake', '-S', str(source), '-B', str(build), '-DGGML_CUDA=ON',
+         f'-DCMAKE_CUDA_ARCHITECTURES={architecture}', '-DLLAMA_CURL=OFF', '-DCMAKE_BUILD_TYPE=Release'],
+        'Configuring the CUDA build', workspace / f'llama-configure-{architecture}.log',
+    )
+    _run_build_step(
+        ['cmake', '--build', str(build), '--config', 'Release', '--target', 'llama-server',
+         '--parallel', str(min(os.cpu_count() or 2, 2))],
+        'Compiling llama.cpp with CUDA', workspace / f'llama-build-{architecture}.log',
+    )
+    return executable, None
 
 
 class LocalWebShopModel:
@@ -565,18 +735,20 @@ class LocalWebShopModel:
         """Keep the local results separate from every hosted checkpoint."""
         self.config = config.copy()
         identity = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
-        root = Path(run_root) if run_root is not None else CHECKPOINT.parent / 'local'
+        root = Path(run_root or os.getenv('WEBSHOP_CHECKPOINT_DIR') or CHECKPOINT.parent / 'local')
         self.run_dir = root.expanduser().resolve() / identity
         self.workspace = Path(gettempdir()) / 'webshop-llama'
         self.process = None
         self.base_url = None
 
     @classmethod
-    def for_evaluation(cls, task_sets):
+    def for_evaluation(cls, task_sets, config):
         """Configure the fixed held-out run and reuse its existing checkpoint path."""
-        config = local_model_config()
-        config.update(held_out_requests=sum(map(len, task_sets.values())), checkpoint_scope='held-out')
-        return cls(config)
+        return cls({
+            **config,
+            'held_out_requests': sum(map(len, task_sets.values())),
+            'checkpoint_scope': 'held-out',
+        })
 
     def start(self):
         """Load GGUF weights and wait for the loopback chat service to become ready."""
@@ -587,13 +759,16 @@ class LocalWebShopModel:
         from webshop_setup import install_missing_packages
 
         architecture = _cuda_architecture()
-        install_missing_packages('huggingface_hub', 'openai', cmake=True)
+        install_missing_packages('huggingface_hub', 'openai')
         from huggingface_hub import hf_hub_download
 
         self.workspace.mkdir(parents=True, exist_ok=True)
-        executable = _cuda_server(self.workspace, architecture)
-        print(f'Loading {LOCAL_MODEL_FILE} from the Hugging Face cache or Hub.', flush=True)
-        weights = hf_hub_download(LOCAL_MODEL_REPO, LOCAL_MODEL_FILE, revision=LOCAL_MODEL_REVISION, token=False)
+        executable, server_env = _cuda_server(self.workspace, architecture)
+        repo_id = self.config['model_repository']
+        filename = f"{self.config['model']}.gguf"
+        print(f'Loading {repo_id}/{filename} from the Hugging Face cache or Hub.', flush=True)
+        weights = hf_hub_download(repo_id, filename, revision=self.config['model_revision'], token=False)
+        print('Starting Qwen on the GPU.', flush=True)
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
@@ -606,7 +781,7 @@ class LocalWebShopModel:
                        'enable_thinking': self.config['enable_thinking'],
                    }), '--no-context-shift']
         with log.open('w', encoding='utf-8') as stream:
-            self.process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
+            self.process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, env=server_env)
         atexit.register(self.close)
         ready = False
         try:
@@ -615,6 +790,7 @@ class LocalWebShopModel:
                 try:
                     if requests.get(f'{self.base_url}/health', timeout=2).ok:
                         ready = True
+                        print('Qwen is ready to score requests.', flush=True)
                         break
                 except requests.RequestException:
                     pass
@@ -713,8 +889,7 @@ class WebShopExperiment:
         """Select the requests and connect the shared runner to one model provider."""
         if provider != 'local' and provider not in PROVIDER_MODELS:
             raise ValueError(f"Choose MODEL_PROVIDER from: local, {', '.join(PROVIDER_MODELS)}.")
-        if provider == 'local' and model is not None:
-            raise ValueError('The local provider uses the pinned Qwen model.')
+        config = local_model_config(model) if provider == 'local' else model_config(provider, model)
         standard_synthetic, standard_human = EXPERIMENT_SIZES['sample']
         max_total = standard_synthetic + standard_human
         max_human = EXPERIMENT_SIZES['full'][1]
@@ -743,7 +918,7 @@ class WebShopExperiment:
         self.local_model = None
         if provider == 'local':
             self.checkpoint_tasks = homework
-            self.local_model = LocalWebShopModel.for_evaluation(self.checkpoint_tasks)
+            self.local_model = LocalWebShopModel.for_evaluation(self.checkpoint_tasks, config)
             path = self.local_model.run_dir
             self.session = EvaluationSession(
                 provider, self.local_model.config, paths=(path / 'checkpoint.sqlite3', path),
@@ -751,7 +926,7 @@ class WebShopExperiment:
             )
         else:
             self.checkpoint_tasks = {DEMO_SET: [self.practice_request], **candidates}
-            self.session = EvaluationSession(provider, model_config(provider, model), saved_only=saved_only)
+            self.session = EvaluationSession(provider, config, saved_only=saved_only)
         self.episodes = {}
 
     def show_requests(self):
@@ -777,10 +952,14 @@ class WebShopExperiment:
 
     def evaluate(self, method):
         """Run or resume one agent and display its scores and a recorded reply."""
-        episodes, _ = self.session.evaluate(
-            self.evaluation_sets, self.catalog, [method], checkpoint_tasks=self.checkpoint_tasks,
-            show_summary=False,
-        )
+        try:
+            episodes, _ = self.session.evaluate(
+                self.evaluation_sets, self.catalog, [method], checkpoint_tasks=self.checkpoint_tasks,
+                show_summary=False,
+            )
+        except KeyboardInterrupt:
+            self.close()
+            raise
         self.episodes[method] = episodes
         _display_agent_completion_results(episodes, self.evaluation_sets)
         self._show_recorded_reply(episodes)
