@@ -37,6 +37,7 @@ MODULE_DIR = SOURCE_DIR.parent
 LOCAL_RESULTS_DIR = MODULE_DIR / 'results' / 'local'
 LEGACY_LOCAL_RESULTS_DIR = MODULE_DIR / 'react_webshop_results' / 'local'
 METHODS = ('Act', 'Reason-only', 'ReAct')
+AGENT_LABELS = {'Reason-only': 'Reason-only', 'Act': 'Act-only', 'ReAct': 'ReAct'}
 REWARD_POLICY = 'confirmed-phrase-v3'
 LOCAL_PROGRESS_INTERVAL = 60
 DEVELOPMENT_COUNT = 20
@@ -50,9 +51,11 @@ CONFIG = {
 }
 
 
-def _load_request_pool(synthetic_count):
-    """Load the shared catalog, one practice request, and the held-out request pool."""
-    products, attributes, instructions = webshop.load_webshop_raw(webshop.download_webshop_data())
+def _load_request_pool(synthetic_count, dataset=None):
+    """Prepare the shared catalog, practice request, and held-out requests."""
+    if dataset is None:
+        dataset = webshop.load_webshop_raw(webshop.download_webshop_data())
+    products, attributes, instructions = dataset
     matched = webshop.match_catalog_requests(webshop.flatten_human_requests(instructions), pd.DataFrame(products))
     catalog, synthetic_tasks = webshop.prepare_webshop_pool(products, attributes)
     development, candidates = webshop.prepare_experiment_task_sets(
@@ -684,7 +687,7 @@ class LocalWebShopModel:
             atexit.unregister(self.close)
 
 
-def _display_agent_example(panels, *, full_prompt=None):
+def _display_agent_example(panels, *, full_prompt=None, scroll=False):
     """Render a readable transcript using the notebook's light colors and escaped text."""
     from IPython.display import display
 
@@ -698,6 +701,8 @@ def _display_agent_example(panels, *, full_prompt=None):
         'margin:0;padding:10px 12px;background-color:#f5f8fc;color:#182536;'
         'white-space:pre-wrap;overflow-wrap:anywhere'
     )
+    if scroll:
+        text_style += ';max-height:360px;overflow:auto'
     cards = [
         f'<div style="{card_style}"><div style="{label_style}">{escape(label)}</div>'
         f'<pre style="{text_style}">{escape(text)}</pre></div>'
@@ -798,7 +803,7 @@ class WebShopExperiment:
     """Prepare and run the local notebook experiment."""
 
     def __init__(self, total_requests=25, human_requests=5, *, model, max_steps=None,
-                 results_limit=None, search_features=(), capture_prompts=False, client_factory=None):
+                 results_limit=None, search_features=(), capture_prompts=False, client_factory=None, dataset=None):
         """Select the requests and configure the local model."""
         original_config = local_model_config(model)
         config = evaluation_config(original_config, max_steps=max_steps, results_limit=results_limit,
@@ -814,7 +819,7 @@ class WebShopExperiment:
         expanded = synthetic_requests > SAMPLE_SYNTHETIC or human_requests > SAMPLE_HUMAN
 
         pool_size = MAX_REQUESTS if expanded else SAMPLE_SYNTHETIC
-        self.catalog, self.practice_request, candidates = _load_request_pool(pool_size)
+        self.catalog, self.practice_request, candidates = _load_request_pool(pool_size, dataset)
         homework = _homework_task_sets(candidates, expanded=expanded)
         requested_counts = {'Synthetic held-out': synthetic_requests, 'Human-written': human_requests}
         self.evaluation_sets = {
@@ -850,13 +855,16 @@ class WebShopExperiment:
         )
         webshop.display_light_table(table)
 
-    def show_prompt(self, method):
+    def show_prompt(self, method, *, illustrative=True):
         """Display the first-turn input and an illustrative reply side by side."""
         prompt = webshop.format_agent_prompt(method, self.practice_request, self.catalog, self.local_model.config)
         excerpt, reply = _illustrate_agent_prompt(method, self.practice_request, prompt)
-        _display_agent_example((('Prompt excerpt', excerpt), ('Illustrative reply', reply)), full_prompt=prompt)
+        panels = [('Prompt excerpt', excerpt)]
+        if illustrative:
+            panels.append(('Illustrative reply', reply))
+        _display_agent_example(panels, full_prompt=prompt)
 
-    def evaluate(self, method):
+    def evaluate(self, method, *, show_summary=True):
         """Run or resume one agent and display its results."""
         config = self.local_model.config
         print(f'Model: {config["model"]}', flush=True)
@@ -871,8 +879,77 @@ class WebShopExperiment:
             raise
         episodes = saved_evaluation(self.evaluation_sets, (method,), config, checkpoint=self.checkpoint)
         self.episodes[method] = episodes
-        _display_agent_completion_results(episodes, self.evaluation_sets)
+        if show_summary:
+            _display_agent_completion_results(episodes, self.evaluation_sets)
         print(f'Action transcripts and structured episodes saved under {self.local_model.run_dir}', flush=True)
+
+    def show_agent_example(self, method, *, unsuccessful=False):
+        """Display one real transcript from the current run, with the recorded checkout."""
+        episodes = self.episodes.get(method, pd.DataFrame())
+        rows = [row for row in episodes.to_dict('records')
+                if row['status'] != 'api_error' and any(
+                    step.get('model_output') or step.get('model_choice') for step in row.get('trace', ())
+                )]
+        if unsuccessful:
+            if rows and all(row['reward'] < 1.0 for row in rows):
+                # The representative episode already showed a failure.
+                return
+            rows = [row for row in rows if row['reward'] < 1.0]
+        if not rows:
+            print('No unsuccessful model trace is available.' if unsuccessful else 'No scored model trace is available.')
+            return
+
+        # Prefer a checkout with a reasoning step when one is available.
+        row = max(rows, key=lambda row: (
+            row['reward'] == 1.0, bool(row.get('purchased_id')),
+            any(step.get('thought') for step in row['trace']),
+        ))
+        heading = 'Recorded unsuccessful attempt' if unsuccessful else 'Recorded model episode'
+        trace = episode_actions(row, details=True, include_raw=False)
+        if purchased := row.get('purchased_id'):
+            title = next((product['title'] for product in self.catalog if product['id'] == purchased), purchased)
+            options = ', '.join(f'{key}: {value}' for key, value in row['selection'].items()) or 'none'
+            trace += f'\n\nPurchase: {title}\nSelected options: {options}'
+        else:
+            trace += '\n\nNo purchase was completed.'
+        _display_agent_example([(heading, trace)], scroll=True)
+
+    def show_comparison(self):
+        """Show the teaching metrics and chart only a complete comparison."""
+        table = _teaching_metrics(self.episodes, sum(map(len, self.evaluation_sets.values())))
+        display_table = table.round(3)
+        webshop.display_light_table(display_table.astype(object).where(display_table.notna(), '—'))
+        if not table['Scored'].eq(table['Planned']).all():
+            print('The comparison is incomplete. Rerun the agent cells to resume.')
+            return
+
+        import matplotlib.pyplot as plt
+
+        with plt.style.context('default'):
+            axis = table.set_index('Agent')[['Average reward', 'Full-reward success rate', 'Purchase completion rate']].plot.bar(
+                rot=0, color=['#346989', '#288176', '#b08442'], ylim=(0, 1), figsize=(8, 3.5),
+            )
+            axis.set_xlabel('')
+            axis.set_ylabel('Reward or share of tasks')
+            axis.legend(loc='upper center', bbox_to_anchor=(0.5, -0.13), fontsize=9)
+            axis.get_figure().tight_layout()
+            plt.show()
+
+    def explain_comparison(self):
+        """Interpret the same requests after all three agents have scored them."""
+        table = _teaching_metrics(self.episodes, sum(map(len, self.evaluation_sets.values()))).set_index('Agent')
+        if not table['Scored'].eq(table['Planned']).all():
+            print('Complete all three evaluations to interpret the comparison.')
+            return
+
+        react = table.loc['ReAct']
+        for label in ('Reason-only', 'Act-only'):
+            baseline = table.loc[label]
+            reward_gap = react['Average reward'] - baseline['Average reward']
+            success_gap = react['Full-reward success rate'] - baseline['Full-reward success rate']
+            print(f'ReAct compared with {label} on these requests. Mean reward difference {reward_gap:+.3f}. '
+                  f'Full-reward success difference {100 * success_gap:+.1f} percentage points.')
+        print('Read the traces alongside these scores to see whether reasoning helped the agent use store feedback.')
 
     def show_results(self):
         """Compare all three agents in the notebook's presentation order."""
@@ -933,6 +1010,27 @@ class WebShopExperiment:
     def close(self):
         """Release a local model started by this experiment."""
         self.local_model.close()
+
+
+def _teaching_metrics(episodes_by_method, planned):
+    """Summarize the five teaching metrics over scored episodes, with coverage."""
+    rows = []
+    for method, label in AGENT_LABELS.items():
+        episodes = episodes_by_method.get(method, pd.DataFrame())
+        scored = episodes.loc[episodes['reward'].notna() & episodes['status'].ne('api_error')] if not episodes.empty else episodes
+        row = {'Agent': label, 'Planned': planned, 'Scored': len(scored)}
+        if not scored.empty:
+            row.update({
+                'Average reward': scored['reward'].mean(),
+                'Full-reward success rate': scored['reward'].eq(1.0).mean(),
+                'Purchase completion rate': scored['purchased_id'].notna().mean(),
+                'Average actions': scored['steps'].mean(),
+                'Average model tokens': scored['tokens'].mean(),
+            })
+        rows.append(row)
+    columns = ['Agent', 'Planned', 'Scored', 'Average reward', 'Full-reward success rate',
+               'Purchase completion rate', 'Average actions', 'Average model tokens']
+    return pd.DataFrame(rows, columns=columns)
 
 
 def _completion_metrics(episodes, planned):

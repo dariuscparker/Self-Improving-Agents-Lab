@@ -351,6 +351,23 @@ class WebShopTests(unittest.TestCase):
         self.assertEqual(results._completion_metrics(episodes.iloc[:1], 1)[overall], '1.000')
         self.assertEqual(results._completion_metrics(episodes.iloc[:1], 1)[incomplete], '—')
 
+    def test_teaching_comparison_counts_scored_purchases_and_available_tokens(self):
+        """The teaching table keeps incomplete runs visible and excludes transport errors."""
+        rows = pd.DataFrame([
+            dict(status='finished', reward=0.5, purchased_id='item', steps=6, tokens=100),
+            dict(status='step_limit', reward=0.0, purchased_id=None, steps=20, tokens=None),
+            dict(status='api_error', reward=None, purchased_id=None, steps=None, tokens=None),
+        ])
+        table = results._teaching_metrics({'ReAct': rows}, planned=3).set_index('Agent')
+        react = table.loc['ReAct']
+        self.assertEqual(react['Scored'], 2)
+        self.assertEqual(react['Average reward'], 0.25)
+        self.assertEqual(react['Full-reward success rate'], 0)
+        self.assertEqual(react['Purchase completion rate'], 0.5)
+        self.assertEqual(react['Average actions'], 13)
+        self.assertEqual(react['Average model tokens'], 100)
+        self.assertTrue(pd.isna(table.loc['Act-only', 'Average reward']))
+
     def test_reward_and_search_revisions_use_separate_checkpoints(self):
         """Changing scoring, result limits, or action budgets cannot reuse old scores."""
         model = 'https://huggingface.co/example/weights/resolve/main/model.gguf'

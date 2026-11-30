@@ -5,7 +5,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 
-def episode_actions(episode, *, details=False):
+def episode_actions(episode, *, details=False, include_raw=True):
     """Format the store actions and model decisions from one saved episode."""
     label = 'Act-only' if episode['method'] == 'Act' else episode['method']
     status = episode.get('error') or episode['status']
@@ -20,7 +20,7 @@ def episode_actions(episode, *, details=False):
             lines.append(f"   Model choice: {step['model_choice']}")
         if step.get('thought'):
             lines.append(f"   Thought: {step['thought']}")
-        if details and step.get('model_output'):
+        if details and (include_raw or not step.get('action')) and step.get('model_output'):
             lines.append(f"   Raw model reply: {step['model_output']}")
         if details and step.get('observation'):
             lines.append(f"   Observation: {step['observation']}")

@@ -18,11 +18,9 @@ When your local helper changes are newer than the GitHub branch, upload the `03_
 
 ## Run the demonstration in Colab
 
-Use the current notebook and `webshop_helpers/` from the same checkout. Connect to a Colab GPU kernel, run setup, and verify the assigned GPU. Checkpoints are saved in the runtime checkout by default.
+Use the current notebook and `webshop_helpers/` from the same checkout. Connect to a Colab GPU and run Part 2 from top to bottom. The three evaluation cells start live Qwen inference on the same ten requests. The notebook uses the corrected reward, improved search, ten visible results, and a 25-action demonstration budget.
 
-`RUN_EXPERIMENT` defaults to `None`, so **Run All** leaves live inference off. Set it to `"smoke"`, rerun the settings cell, and run the smoke cell. This short live check runs two Act-only and two ReAct episodes before the larger comparisons. After the smoke passes, select and run `"retrieval"`, then `"results-limit"`, then `"action-budget"`. The comparisons reuse matching completed conditions. Use the results to set `SEARCH_FEATURES`, `RESULTS_LIMIT`, and `MAX_STEPS`. Set `FINAL_CONFIG_FROZEN = True` before selecting `"held-out"` and rerunning setup for the final comparison.
-
-If you reconnect to the same runtime, rerun setup and the smoke stage to verify its saved results. Only the selected stage starts model calls. [Colab extension guide](https://github.com/googlecolab/colab-vscode/wiki/User-Guide)
+Each agent resumes from its saved checkpoint if the runtime still has the files. The notebook shows the prompts, recorded episodes, and comparison. The controlled-experiment utilities and findings are documented in the [WebShop audit](webshop_audit.md). [Colab extension guide](https://github.com/googlecolab/colab-vscode/wiki/User-Guide)
 
 ### Reproduce from a fork
 
@@ -30,7 +28,7 @@ Open the notebook from a checkout of your fork to use its helpers. For a remote 
 
 ## Local experiment results
 
-Set `TOTAL_REQUESTS` and `HUMAN_REQUESTS` in Part 2. Each agent cell refreshes progress every 60 seconds and replaces its action panel after each episode.
+Each agent cell refreshes progress every 60 seconds and replaces its action panel after each episode.
 
 New runs write to `results/local/<run-id>/`. The notebook prints the actual location. Existing runs can resume from their original checkpoint location.
 
@@ -39,6 +37,6 @@ New runs write to `results/local/<run-id>/`. The notebook prints the actual loca
 - `episodes.jsonl.gz` contains saved actions, observations, and model replies for analysis.
 - `scores.csv` and `manifest.json` record the scores and experiment settings.
 
-Rerun the selected stage to resume an interrupted evaluation while the checkpoint is available. Download the checkpoint and exports before a runtime reset or deletion. If you have persistent storage, you can point `WEBSHOP_CHECKPOINT_DIR` there before setup.
+Rerun the evaluation cell to resume an interrupted evaluation while the checkpoint is available. Download the checkpoint and exports before a runtime reset or deletion. If you have persistent storage, you can point `WEBSHOP_CHECKPOINT_DIR` there before setup.
 
 [Product catalog field reference](product_catalog_fields.md) · [ReAct paper](https://arxiv.org/abs/2210.03629) · [WebShop](https://github.com/princeton-nlp/WebShop)

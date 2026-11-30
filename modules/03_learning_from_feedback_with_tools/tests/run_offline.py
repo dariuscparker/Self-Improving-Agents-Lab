@@ -1,4 +1,4 @@
-"""Execute the active WebShop notebooks in fresh kernels with live stages disabled."""
+"""Execute the active WebShop notebooks in fresh kernels with simulated inference."""
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -26,29 +26,61 @@ def run():
                 if cell.cell_type != "code":
                     continue
                 if name == LOCAL_NOTEBOOK and cell.id == "experiment-setup":
-                    # Run All must stop short of every live stage.
-                    cell.source += """
-def fail_if_live(*args, **kwargs):
-    raise AssertionError("Run All tried to start live inference.")
+                    # Inject a deterministic client before setup. The real simulator and runner still execute.
+                    cell.source = """
+import json
+import re
+from os import environ
+from types import SimpleNamespace
 
-audit.run_live_smoke = fail_if_live
-audit.run_development_comparison = fail_if_live
-experiment.evaluate = fail_if_live
-"""
+environ["WEBSHOP_CHECKPOINT_DIR"] = str(Path.cwd() / "results" / "test")
+
+def simulate_reply(**request):
+    system, user = (message["content"] for message in request["messages"])
+    if user.startswith("{"):
+        listing = json.loads(user)["candidates"][0]
+        text = json.dumps({"asin": listing["asin"], "options": {}})
+    else:
+        page = user.rsplit("Observation: ", 1)[-1]
+        listings = re.findall(r"(?m)^\\[([A-Z0-9]+)\\] ", page)
+        if "[Buy Now]" in page:
+            action = "click[Buy Now]"
+        elif listings:
+            action = f"click[{listings[0]}]"
+        else:
+            action = "search[shirt]"
+        thought = "Thought: Check the visible listing.\\n" if "write one short Thought:" in system else ""
+        text = thought + f"Action: {action}"
+    usage = SimpleNamespace(total_tokens=15, prompt_tokens=10, completion_tokens=5)
+    return SimpleNamespace(usage=usage, choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
+
+def simulated_client():
+    return SimpleNamespace(close=lambda: None, chat=SimpleNamespace(
+        completions=SimpleNamespace(create=simulate_reply),
+    ))
+
+""" + cell.source.replace("dataset=dataset,", "dataset=dataset, client_factory=simulated_client,")
                 compile(cell.source, name, "exec")
             if name == LOCAL_NOTEBOOK:
-                notebook.cells.append(nbformat.v4.new_code_cell(
-                    "assert RUN_EXPERIMENT is None\n"
-                    "assert not experiment.episodes\n"
-                ))
-                # Selecting smoke must work without any external checkpoint storage.
-                settings = next(cell.source for cell in notebook.cells if cell.id == "dd181dd8")
-                notebook.cells.append(nbformat.v4.new_code_cell(
-                    'from os import environ\n'
-                    'environ.pop("WEBSHOP_CHECKPOINT_DIR", None)\n'
-                    + settings.replace('RUN_EXPERIMENT = None', 'RUN_EXPERIMENT = "smoke"')
-                    + '\nassert CHECKPOINT_DIR == results_io.LOCAL_RESULTS_DIR.resolve()\n'
-                ))
+                notebook.cells.append(nbformat.v4.new_code_cell("""
+assert list(experiment.episodes) == ["Reason-only", "Act", "ReAct"]
+assert all(len(rows) == TOTAL_REQUESTS for rows in experiment.episodes.values())
+assert {frozenset(rows["id"]) for rows in experiment.episodes.values()} == {
+    frozenset(task["id"] for tasks in experiment.evaluation_sets.values() for task in tasks)
+}
+assert all(rows["status"].eq("finished").all() for rows in experiment.episodes.values())
+assert experiment.local_model.config["results_limit"] == RESULTS_LIMIT
+assert experiment.local_model.config["max_steps"] == MAX_STEPS
+assert experiment.local_model.config["search_features"] == list(SEARCH_FEATURES)
+assert experiment.local_model.config["reward_policy"] == results_io.REWARD_POLICY
+
+def fail_if_rescored():
+    raise AssertionError("A completed checkpoint should not start inference.")
+
+experiment.client_factory = fail_if_rescored
+for method in experiment.episodes:
+    experiment.evaluate(method, show_summary=False)
+"""))
             NotebookClient(
                 notebook, timeout=120, kernel_name="python3",
                 resources={"metadata": {"path": str(copy)}},
