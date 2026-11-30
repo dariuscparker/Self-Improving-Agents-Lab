@@ -68,16 +68,38 @@ The Colab setup cell requested `03_react/helpers/webshop_setup.py`. The GitHub f
 
 **Status** — Offline triage complete. Fixes and live comparisons are planned.
 
-The reference listing was present in the catalog and earned full reward on checkout. None of the eight reported queries surfaced it in the five visible results. The strongest query ranked it sixth. The audit also reproduced false reward credit for a negated attribute. [Audit evidence and fix plan](webshop_audit.md)
+The reference listing was present in the catalog and earned full reward on checkout. None of the eight reported queries surfaced it in the five visible results. The strongest query ranked it sixth. The audit also reproduced false reward credit for a negated attribute. See the local `webshop_audit.md` for the replay.
 
 ## 2026-11-29 · Retrieval and reward validation
 
 **Status** — Offline ablations and independent reward tests passed. Live development comparisons are pending.
 
-On 80 frozen development requests, normalization plus attribute and option indexing improved Hit@5 from 72/80 to 78/80. A limit of ten reached 80/80, and larger limits added input tokens without recovering more references. The corrected scorer rejects negated attribute evidence. Its all-task reference audit flagged 141 synthetic requests whose reference purchases no longer earn full reward, including requests that contradict descriptions. Those task IDs were retained. [Measurements and benchmark comparison](webshop_audit.md#offline-implementation-and-results--november-29-2026)
+On 80 frozen development requests, normalization plus attribute and option indexing improved Hit@5 from 72/80 to 78/80. A limit of ten reached 80/80, and larger limits added input tokens without recovering more references. The corrected scorer rejects negated attribute evidence. Its all-task reference audit flagged 141 synthetic requests whose reference purchases no longer earn full reward, including requests that contradict descriptions. Those task IDs were retained. The local `webshop_audit.md` holds the full measurements.
 
 ## 2026-11-29 · Source review of flagged synthetic requests
 
 **Status** — All 141 cases reviewed and wording-variation tests added. The live smoke is blocked by the lack of an accessible CUDA runtime here.
 
-The shortfalls came from explicit source contradictions, ambiguous box-spring wording, and the difference between a shopper’s purpose and a product attribute. All original requests are retained. The catalog probe found no alternative that satisfies the flagged requests under the current scorer. [Source review and live gate](webshop_audit.md#follow-up--task-review-and-live-experiment-gate)
+The shortfalls came from explicit source contradictions, ambiguous box-spring wording, and the difference between a shopper’s purpose and a product attribute. All original requests are retained. The catalog probe found no alternative that satisfies the flagged requests under the current scorer.
+
+## 2026-11-29 · Act-only and ReAct prompt audit
+
+**Status** — Both draft instructions are now in the 20-request comparison under prompt version `evidence-v2`. The offline audit measures instruction coverage and text length. Live score and token changes are still unverified.
+
+The two agents share the same shopping and navigation rules. Their demonstration actions and observations match after removing ReAct’s one example thought. This follows the paper’s matched prompting comparison. The original ReAct instruction already called for sparse thoughts. [Prompt definitions](webshop_helpers/helpers.py#L559) · [ReAct paper, Appendix C.3](https://arxiv.org/html/2210.03629#S4)
+
+**What the replay showed.** On `WS-04`, both agents chose size 10.5 and the `Black` option on a listing that explicitly mentions rubber soles. The scorer expected the hidden reference option `Black1901` and awarded 0.6667. The reference appeared third for the same search and earned 1.0 with its recorded options. The shopper asked for black and gave no price limit. ReAct nevertheless brought a $50 threshold into its thought. The invented threshold is a prompt issue. The variant label is an evaluation ambiguity. [Scoring and listing view](webshop_helpers/webshopenv.py#L194)
+
+**What the agents can verify.** Using the scorer’s phrase matching to check the actual model-visible text, 18 of the 20 evaluation reference pages initially omitted evidence for at least one attribute the scorer confirmed. Fifteen still had a gap after opening **Description** with the current observation limit. The corresponding development counts were 8 of 10 and 1 of 10. Catalog metadata and truncated descriptions can account for the gap. These counts measure visibility of matching phrases, rather than whether a model could infer a feature or find a different product.
+
+**Shared instruction.** The navigation rules, demonstration actions, and agent-specific reply formats are preserved.
+
+> You shop in a simulator. Output one Action: search[query] or click[visible label] per turn. Before buying, verify requested features and selected options. Compare price only with a stated budget. If evidence is missing, use click[Description] once or compare listings. Treat missing details as unknown. Use click[Back to Results] to compare or click[Back to Search] to retry.
+
+**ReAct instruction.** The thought identifies a visible fact and the next check.
+
+> For a search revision, listing comparison, or uncertain purchase, write one brief Thought: naming a visible fact and the next check. Then give the Action. For routine clicks, give only the Action.
+
+The draft commands passed all 40 scripted action checks on 10 development requests. Qwen tokenizer counts for system text alone were 351 → 359 for Act-only and 385 → 393 for ReAct with the shared draft. The separate Thought wording gives 404 for ReAct when combined with the shared draft. These counts exclude chat framing, observations, and generated output. [Qwen tokenizer](https://huggingface.co/Qwen/Qwen3.6-27B/blob/main/tokenizer.json)
+
+A live ablation can isolate the shared and ReAct-only wording on the same 10 frozen development requests with the pinned Qwen revision, 15 actions, and 10 results. Compare full reward, mean reward, invalid actions, and server-reported input and output tokens.

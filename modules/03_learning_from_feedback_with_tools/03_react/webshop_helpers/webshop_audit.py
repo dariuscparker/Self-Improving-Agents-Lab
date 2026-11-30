@@ -92,15 +92,6 @@ def retrieval_rows(catalog, tasks, *, count_tokens=None, **search_settings):
     return pd.DataFrame(rows)
 
 
-def summarize_retrieval(rows):
-    """Report reference hits, full-ranking MRR, and visible prompt lengths."""
-    return rows.groupby(['query', 'limit'], sort=False).agg(
-        requests=('task_id', 'size'), hit=('hit', 'mean'), mrr=('reciprocal_rank', 'mean'),
-        zero=('zero', 'mean'), observation_chars=('observation_chars', 'mean'),
-        one_shot_chars=('one_shot_chars', 'mean'), reference_checkout=('reference_checkout', 'mean'),
-    )
-
-
 def feasibility_rows(catalog, tasks):
     """Isolate checkout from retrieval and retain every reference that falls short."""
     env = WebShopEnv(catalog)

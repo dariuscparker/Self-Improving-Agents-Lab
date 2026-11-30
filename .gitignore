@@ -48,3 +48,8 @@ gsm8k_*_results.json
 command_lines.txt
 .env
 .env.*
+
+# ===== Local WebShop audit, archives, and tests =====
+/modules/03_learning_from_feedback_with_tools/03_react/webshop_audit.md
+/archived_notebooks/
+/modules/03_learning_from_feedback_with_tools/tests/

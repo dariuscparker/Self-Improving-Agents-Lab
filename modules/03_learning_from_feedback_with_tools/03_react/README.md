@@ -1,6 +1,6 @@
 # ReAct with WebShop
 
-[Part 1: WebShop EDA](03_react_webshop_eda.ipynb) explores the product catalog, human-written requests, synthetic requests, and simulator. [Part 2: Local Qwen experiment](03_react_webshop_exp_local_model.ipynb) compares Reason-only, Act-only, and ReAct on the same requests.
+[Part 1: WebShop EDA](03_react_webshop_eda.ipynb) explores the product catalog, human-written requests, synthetic requests, and simulator. [Part 2: Local Qwen experiment](03_react_webshop_exp_local_model.ipynb) compares Act-only and ReAct on the same requests.
 
 Use a Colab GPU runtime for Part 2. It loads the pinned Qwen3.6-27B weights from Hugging Face and runs inference with llama.cpp. In Jupyter or VS Code, install the shared dependencies with `python -m pip install -r requirements.txt` from this folder. Both notebooks reuse the cached WebShop files under `data/` and download only missing files.
 
@@ -18,9 +18,15 @@ When your local helper changes are newer than the GitHub branch, upload the `03_
 
 ## Run the demonstration in Colab
 
-Use the current notebook and `webshop_helpers/` from the same checkout. Connect to a Colab GPU and run Part 2 from top to bottom. The three evaluation cells start live Qwen inference on the same ten requests. The notebook uses the corrected reward, improved search, ten visible results, and a 25-action demonstration budget.
+Use the current notebook and `webshop_helpers/` from the same checkout. Connect to a Colab GPU and run Part 2 from top to bottom. The two evaluation cells start live Qwen inference on the same 20 requests (16 synthetic and four human-written). Both agents use the corrected reward, improved search, ten visible results, and a 15-action budget.
 
-Each agent resumes from its saved checkpoint if the runtime still has the files. The notebook shows the prompts, recorded episodes, and comparison. The controlled-experiment utilities and findings are documented in the [WebShop audit](webshop_audit.md). [Colab extension guide](https://github.com/googlecolab/colab-vscode/wiki/User-Guide)
+Each agent resumes from its saved checkpoint if the runtime still has the files. The notebook shows examples of how both agents use feedback, live episode progress, and a comparison of reward, success, actions, and tokens. [Colab extension guide](https://github.com/googlecolab/colab-vscode/wiki/User-Guide)
+
+### Earlier run and the one-shot baseline
+
+Reason-only asks the model to choose a product and options once from listings that Python retrieved. Python then carries out the purchase, so the model never gets another decision based on shopping feedback. The interactive experiment gives Act-only and ReAct the same tools and observation loop so it can measure the effect of adding explicit reasoning.
+
+The earlier 10-request, 25-action run is saved in the local `archived_notebooks/` directory. Its scores and checkpoints belong to the earlier configuration. The current prompts verify listing evidence and keep ReAct thoughts brief. Prompt changes use a separate checkpoint version. [Prompt audit and rationale](experiment_log.md#2026-11-29--act-only-and-react-prompt-audit)
 
 ### Reproduce from a fork
 

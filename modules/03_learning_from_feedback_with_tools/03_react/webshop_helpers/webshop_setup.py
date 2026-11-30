@@ -58,8 +58,6 @@ def load_notebook_data(webshop):
 def load_experiment_notebook():
     """Load the teaching notebook's modules and cached WebShop data together."""
     webshop, results = load_notebook_modules(include_results=True)
-    if not hasattr(results.WebShopExperiment, 'show_agent_example'):
-        raise ImportError('This checkout is older than the notebook. Load the matching 03_react/webshop_helpers folder.')
     print(f'WebShop setup: {Path(__file__).resolve()}')
     return webshop, results, load_notebook_data(webshop)
 

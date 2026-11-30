@@ -748,41 +748,11 @@ def _illustrate_agent_prompt(method, request, full_prompt):
     return f'{rule}\n\n{first_message}', action
 
 
-def _navigation_counts(trace):
-    """Count searches and opened listings, including traces saved before navigation flags."""
-    queries, result_sets, opened = set(), set(), set()
-    searches = repeats = 0
-    for step in trace:
-        action = step.get('action') or ''
-        observation = step.get('observation') or ''
-        if step.get('valid') and action.startswith('search['):
-            searches += 1
-            if 'repeated_search' in step:
-                repeats += bool(step['repeated_search'])
-            else:
-                words = frozenset(re.findall(r'[a-z0-9]+', action[7:-1].casefold()))
-                results = frozenset(re.findall(r'^\[([A-Za-z0-9]+)\] ', observation, re.MULTILINE))
-                complete = bool(results) or observation.startswith('No matching products')
-                repeats += words in queries or (complete and results in result_sets)
-                queries.add(words)
-                if complete:
-                    result_sets.add(results)
-        elif step.get('valid') and action.startswith('click['):
-            if 'opened_listing' in step:
-                listing = step['opened_listing']
-            else:
-                # A legacy listing click names the same ID as the item page it opens.
-                match = re.match(r'^Item \[([^\]]+)\]', observation)
-                listing = match[1] if match and match[1].casefold() == action[6:-1].casefold() else None
-            if listing:
-                opened.add(listing)
-    return searches, repeats, len(opened)
-
-
 def evaluation_config(config, *, max_steps=None, results_limit=None, search_features=(), capture_prompts=False):
     """Version the scorer and keep each controlled treatment in its own checkpoint."""
     settings = {
         **config, 'reward_policy': REWARD_POLICY, 'navigation_policy': webshop.GUIDED_NAVIGATION_POLICY,
+        'prompt_policy': webshop.INTERACTIVE_PROMPT_VERSION,
         'search_features': [name for name in SEARCH_FEATURES if name in search_features],
         'capture_prompts': capture_prompts, 'trace_version': 2,
     }
@@ -827,13 +797,6 @@ class WebShopExperiment:
         }
 
         self.checkpoint_tasks = homework
-        self.historical_runs = [
-            LocalWebShopModel.for_evaluation(homework, legacy_config)
-            for legacy_config in (
-                {**original_config, 'navigation_policy': webshop.GUIDED_NAVIGATION_POLICY},
-                original_config,
-            )
-        ]
         self.local_model = LocalWebShopModel.for_evaluation(homework, config)
         self.client_factory = client_factory or self.local_model.client
         self.checkpoint = self.local_model.run_dir / 'checkpoint.sqlite3'
@@ -914,10 +877,13 @@ class WebShopExperiment:
             trace += '\n\nNo purchase was completed.'
         _display_agent_example([(heading, trace)], scroll=True)
 
-    def show_comparison(self):
-        """Show the teaching metrics and chart only a complete comparison."""
-        table = _teaching_metrics(self.episodes, sum(map(len, self.evaluation_sets.values())))
+    def show_comparison(self, *, methods=tuple(AGENT_LABELS)):
+        """Show the selected agents and chart only a complete comparison."""
+        table = _teaching_metrics(self.episodes, sum(map(len, self.evaluation_sets.values())), methods=methods)
         display_table = table.round(3)
+        display_table['Full-reward success rate'] = table['Full-reward success rate'].map(
+            '{:.1%}'.format, na_action='ignore',
+        )
         webshop.display_light_table(display_table.astype(object).where(display_table.notna(), '—'))
         if not table['Scored'].eq(table['Planned']).all():
             print('The comparison is incomplete. Rerun the agent cells to resume.')
@@ -935,72 +901,28 @@ class WebShopExperiment:
             axis.get_figure().tight_layout()
             plt.show()
 
-    def explain_comparison(self):
-        """Interpret the same requests after all three agents have scored them."""
-        table = _teaching_metrics(self.episodes, sum(map(len, self.evaluation_sets.values()))).set_index('Agent')
+    def explain_comparison(self, *, methods=tuple(AGENT_LABELS)):
+        """Report matched performance and model-token differences for ReAct."""
+        table = _teaching_metrics(self.episodes, sum(map(len, self.evaluation_sets.values())), methods=methods)
         if not table['Scored'].eq(table['Planned']).all():
-            print('Complete all three evaluations to interpret the comparison.')
             return
 
+        table = table.set_index('Agent')
         react = table.loc['ReAct']
-        for label in ('Reason-only', 'Act-only'):
-            baseline = table.loc[label]
+        for label, baseline in table.drop(index='ReAct').iterrows():
             reward_gap = react['Average reward'] - baseline['Average reward']
             success_gap = react['Full-reward success rate'] - baseline['Full-reward success rate']
-            print(f'ReAct compared with {label} on these requests. Mean reward difference {reward_gap:+.3f}. '
-                  f'Full-reward success difference {100 * success_gap:+.1f} percentage points.')
-        print('Read the traces alongside these scores to see whether reasoning helped the agent use store feedback.')
+            print(f'ReAct vs {label} on these requests. Mean reward {reward_gap:+.3f}. '
+                  f'Full-reward success {100 * success_gap:+.1f} percentage points.')
+            token_gap = react['Average model tokens'] - baseline['Average model tokens']
+            if pd.notna(token_gap):
+                print(f'Mean model tokens per request {token_gap:+,.1f}.')
 
     def show_results(self):
         """Compare all three agents in the notebook's presentation order."""
         agents = {'Reason-only': 'Reason-only', 'Act-only': 'Act', 'ReAct': 'ReAct'}
         episodes = {label: self.episodes.get(method, pd.DataFrame()) for label, method in agents.items()}
         display_completion_results(episodes, self.evaluation_sets)
-
-    def show_navigation_diagnostics(self, *, original=False):
-        """Display navigation from the active run or replay the original local checkpoint."""
-        episodes_by_method = self.episodes
-        if original:
-            for run in self.historical_runs:
-                checkpoint = run.run_dir / 'checkpoint.sqlite3'
-                episodes = saved_evaluation(
-                    self.evaluation_sets, ('Act', 'ReAct'), run.config, checkpoint=checkpoint,
-                )
-                if not episodes.empty:
-                    print(f'Historical diagnostics · legacy scorer with known false positives ({checkpoint}).')
-                    break
-            else:
-                print('No original Act-only or ReAct episodes are available in this runtime.')
-                return
-            episodes_by_method = dict(tuple(episodes.groupby('method')))
-
-        rows = []
-        first_react_limit = None
-        for method, label in (('Act', 'Act-only'), ('ReAct', 'ReAct')):
-            for episode in episodes_by_method.get(method, pd.DataFrame()).to_dict('records'):
-                if episode['status'] == 'api_error':
-                    rows.append({'Agent': label, 'Request': episode['id'], 'Status': episode.get('error', 'API error')})
-                    continue
-                trace = episode.get('trace') or []
-                searches, repeats, opened = _navigation_counts(trace)
-                rows.append({
-                    'Agent': label,
-                    'Request': episode['id'],
-                    'Status': episode['status'],
-                    'Turns': episode['steps'],
-                    'Searches': searches,
-                    'Repeated searches': repeats,
-                    'Listings opened': opened,
-                    'Invalid actions': episode.get('invalid_actions'),
-                    'Turns with a thought': sum(bool(step.get('thought')) for step in trace),
-                })
-                if method == 'ReAct' and episode['status'] == 'step_limit' and first_react_limit is None:
-                    first_react_limit = episode
-        if rows:
-            webshop.display_light_table(pd.DataFrame(rows))
-        if first_react_limit is not None:
-            print('ReAct trace for a request that reached the turn limit')
-            print(webshop.format_trace(first_react_limit, max_obs_chars=200))
 
     def explain_results(self):
         """Show the paired comparison and a recorded failure."""
@@ -1012,24 +934,27 @@ class WebShopExperiment:
         self.local_model.close()
 
 
-def _teaching_metrics(episodes_by_method, planned):
-    """Summarize the five teaching metrics over scored episodes, with coverage."""
+def _teaching_metrics(episodes_by_method, planned, *, methods=tuple(AGENT_LABELS)):
+    """Summarize the selected agents' scored episodes and coverage."""
     rows = []
-    for method, label in AGENT_LABELS.items():
+    for method in methods:
+        label = AGENT_LABELS[method]
         episodes = episodes_by_method.get(method, pd.DataFrame())
         scored = episodes.loc[episodes['reward'].notna() & episodes['status'].ne('api_error')] if not episodes.empty else episodes
         row = {'Agent': label, 'Planned': planned, 'Scored': len(scored)}
         if not scored.empty:
+            full_reward = scored['reward'].eq(1.0)
             row.update({
                 'Average reward': scored['reward'].mean(),
-                'Full-reward success rate': scored['reward'].eq(1.0).mean(),
+                'Tasks with full reward': f'{full_reward.sum()} / {len(scored)}',
+                'Full-reward success rate': full_reward.mean(),
                 'Purchase completion rate': scored['purchased_id'].notna().mean(),
                 'Average actions': scored['steps'].mean(),
                 'Average model tokens': scored['tokens'].mean(),
             })
         rows.append(row)
-    columns = ['Agent', 'Planned', 'Scored', 'Average reward', 'Full-reward success rate',
-               'Purchase completion rate', 'Average actions', 'Average model tokens']
+    columns = ['Agent', 'Planned', 'Scored', 'Average reward', 'Tasks with full reward',
+               'Full-reward success rate', 'Purchase completion rate', 'Average actions', 'Average model tokens']
     return pd.DataFrame(rows, columns=columns)
 
 
@@ -1039,8 +964,10 @@ def _completion_metrics(episodes, planned):
     if not episodes.empty:
         rewards = episodes.loc[episodes['status'].ne('api_error'), 'reward'].dropna()
     incomplete = rewards.loc[rewards.lt(1.0)]
+    full_reward = rewards.eq(1.0)
     return {
-        'Tasks with full reward': f'{rewards.eq(1.0).sum()} / {planned}',
+        'Tasks with full reward': f'{full_reward.sum()} / {len(rewards)}' if not rewards.empty else '—',
+        'Full-reward success rate': f'{full_reward.mean():.1%}' if not rewards.empty else '—',
         'Average reward on incomplete tasks': f'{incomplete.mean():.3f}' if not incomplete.empty else '—',
         'Average reward on all scored tasks': f'{rewards.mean():.3f}' if not rewards.empty else '—',
         'Unscored': planned - len(rewards),

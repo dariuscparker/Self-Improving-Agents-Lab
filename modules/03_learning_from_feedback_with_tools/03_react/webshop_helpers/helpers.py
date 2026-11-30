@@ -556,26 +556,6 @@ def ask_model(client, system, prompt, cfg, *, usage_record=None):
 # Agent prompts and policies
 
 
-_REACT_EXAMPLE = (
-    'Example:\n'
-    'Instruction: i need a black wireless mouse under $30\n'
-    'Observation: Shopping home. Available: search[query]\n'
-    'Action: search[black wireless mouse]\n'
-    'Observation: Search results. Click a bracketed product ID:\n'
-    '[B001] Wired Gaming Mouse | $19.99 (electronics)\n'
-    '[B002] Slim Wireless Optical Mouse | $24.99 (electronics)\n'
-    '[Back to Search]\n'
-    'Thought: B001 is wired; inspect B002 which is wireless and under $30.\n'
-    'Action: click[B002]\n'
-    'Observation: Item [B002] Slim Wireless Optical Mouse | $24.99 | Category: electronics\n'
-    'color: [silver] [black]\n'
-    'Selected: {}\n'
-    '[Description] [Buy Now] [Back to Results] [Back to Search]\n'
-    'Action: click[black]\n'
-    'Observation: Selected color: black ...\n'
-    'Action: click[Buy Now]'
-)
-
 _ACT_EXAMPLE = (
     'Example:\n'
     'Instruction: i need a black wireless mouse under $30\n'
@@ -596,18 +576,25 @@ _ACT_EXAMPLE = (
 )
 
 
+# Both policies see the same example trajectory. ReAct adds one thought before inspecting a listing.
+_REACT_EXAMPLE = _ACT_EXAMPLE.replace(
+    'Action: click[B002]\n',
+    'Thought: B001 is wired; inspect B002 which is wireless and under $30.\nAction: click[B002]\n',
+    1,
+)
+
+INTERACTIVE_PROMPT_VERSION = 'evidence-v2'
 _SHOPPING_RULES = (
-    'You operate a SIMULATED e-commerce store. '
-    'Only observations show real products, prices, and clickable options. '
-    'Output exactly one Action per turn using search[words] or click[visible label]. '
-    'Use click[Back to Results] to compare another item or click[Back to Search] to search again. '
-    'Verify required options and price constraints before click[Buy Now].'
+    'You shop in a simulator. Output one Action: search[query] or click[visible label] per turn. '
+    'Before buying, verify requested features and selected options. Compare price only with a stated budget. '
+    'If evidence is missing, use click[Description] once or compare listings. Treat missing details as unknown. '
+    'Use click[Back to Results] to compare or click[Back to Search] to retry.'
 )
 _AGENT_INSTRUCTIONS = {
     'Act': 'Output only one "Action: ..." line per turn; do not include Thought or extra text.',
     'ReAct': (
-        'For a decision that needs planning or comparing listings, write one short Thought: line before Action. '
-        'For routine clicks, output only the Action line.'
+        'For a search revision, listing comparison, or uncertain purchase, write one brief Thought: naming '
+        'a visible fact and the next check. Then give the Action. For routine clicks, give only the Action.'
     ),
     'Reason-only': (
         'Choose a product and its options to satisfy the shopping request. '
