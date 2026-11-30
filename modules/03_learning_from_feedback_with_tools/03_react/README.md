@@ -16,6 +16,14 @@ Each notebook finds the available checkout or fetches its configured branch for 
 
 When your local helper changes are newer than the GitHub branch, upload the `03_react/helpers/` folder from the VS Code Explorer using **Upload to Colab**. Select the server running the notebook. Rerun setup once `/content/helpers/webshop_setup.py` exists. If you upload to a different directory, set `WEBSHOP_MODULE_DIR` to the remote directory that contains the `helpers/` folder. [Colab extension upload guide](https://github.com/googlecolab/colab-vscode/wiki/User-Guide#uploading-files-to-colab-servers)
 
+## Run the demonstration in Colab
+
+Use the current notebook and `helpers/` from the same checkout. Connect the notebook to the Colab GPU kernel and mount Google Drive on that server. The default checkpoint folder is `/content/drive/MyDrive/webshop-results`. Run setup and verify the assigned GPU before selecting a live stage.
+
+`RUN_EXPERIMENT` defaults to `None`, so **Run All** leaves live inference off. Set it to `"smoke"`, rerun the settings cell, and run the smoke cell. After the smoke passes, select and run `"retrieval"`, then `"results-limit"`, then `"action-budget"`. The comparisons reuse matching completed conditions. Use the results to set `SEARCH_FEATURES`, `RESULTS_LIMIT`, and `MAX_STEPS`. Set `FINAL_CONFIG_FROZEN = True` before selecting `"held-out"` and rerunning setup for the final comparison.
+
+After reconnecting, mount the same Drive and run the smoke stage again to verify its saved results. Only the selected stage can start model calls. [Colab extension guide](https://github.com/googlecolab/colab-vscode/wiki/User-Guide#mounting-google-drive)
+
 ## Local experiment results
 
 Set `TOTAL_REQUESTS` and `HUMAN_REQUESTS` in Part 2. Each agent cell refreshes progress every 60 seconds and replaces its action panel after each episode.

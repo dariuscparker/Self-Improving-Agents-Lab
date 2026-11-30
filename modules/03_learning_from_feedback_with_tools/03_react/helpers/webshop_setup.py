@@ -1,5 +1,5 @@
 """Set up the shared WebShop modules and load the notebooks' cached data."""
-from importlib import import_module
+from importlib import import_module, invalidate_caches
 from importlib.util import find_spec
 from pathlib import Path
 from shutil import which
@@ -21,23 +21,22 @@ def load_notebook_modules(*, include_results=False):
     folder = Path(__file__).resolve().parent
     names = ('webshopenv', 'helpers')
     if include_results:
-        names += ('webshop_display', 'webshop_results')
+        names += ('webshop_display', 'webshop_results', 'webshop_audit')
     missing = [f'{name}.py' for name in names if not (folder / f'{name}.py').is_file()]
     if missing:
         raise ImportError(f'Update the WebShop checkout at {folder}. Missing: {", ".join(missing)}.')
 
-    install_missing_packages('pandas', 'requests')
+    install_missing_packages('pandas', 'requests', 'matplotlib')
     module_path = str(folder.parent)
     if module_path in sys.path:
         sys.path.remove(module_path)
     sys.path.insert(0, module_path)
 
-    # Import this checkout's package even if a different checkout ran in this kernel.
-    loaded = sys.modules.get('helpers')
-    if loaded is not None and Path(getattr(loaded, '__file__', '') or '').resolve() != folder / '__init__.py':
-        for name in list(sys.modules):
-            if name == 'helpers' or name.startswith('helpers.'):
-                del sys.modules[name]
+    # Reload only this package when the setup cell is rerun after a helper update.
+    invalidate_caches()
+    for name in list(sys.modules):
+        if name == 'helpers' or name.startswith('helpers.'):
+            del sys.modules[name]
 
     webshop = import_module('helpers.helpers')
     if include_results:

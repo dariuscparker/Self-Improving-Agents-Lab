@@ -446,12 +446,12 @@ def choose_first_options(env):
         print(f'Picked {name}: {choice}')
 
 
-def run_practice_checkout(goal, catalog, *, results_limit):
+def run_practice_checkout(goal, catalog, *, results_limit, search_features=()):
     """Walk through one checkout with a fixed policy and print the store responses."""
-    store = WebShopEnv(catalog, results_limit=results_limit)
+    store = WebShopEnv(catalog, results_limit=results_limit, search_features=search_features)
     print(store.reset(goal))
 
-    search_action = f"search[{query_from_instruction(goal['instruction'])}]"
+    search_action = f"search[{_evaluation_query(goal, store)}]"
     results, _, _, _ = store.step(search_action)
     print(f'\n{search_action}\n{results}')
     if not store.results:
@@ -482,7 +482,7 @@ def _episode_summary(env, method, goal, status, trace, seconds=0.0, tokens=None)
         'status': status,
         'steps': env.steps,
         'invalid_actions': env.invalid,
-        'purchased_id': env.current,
+        'purchased_id': env.current if env.done else None,
         'target_id': goal['target_id'],
         'selection': dict(env.selected),
         'latency_s': seconds,
@@ -519,7 +519,7 @@ class ModelRequestError(RuntimeError):
         self.stop_run = stop_run
 
 
-def ask_model(client, system, prompt, cfg):
+def ask_model(client, system, prompt, cfg, *, usage_record=None):
     """Send a chat request and return the response text, token count, and elapsed time."""
     from openai import APIConnectionError, APIStatusError
 
@@ -537,6 +537,9 @@ def ask_model(client, system, prompt, cfg):
             )
             usage = getattr(response, 'usage', None)
             used = getattr(usage, 'total_tokens', None) if usage else None
+            if usage_record is not None and usage:
+                usage_record['input_tokens'] = getattr(usage, 'prompt_tokens', None)
+                usage_record['output_tokens'] = getattr(usage, 'completion_tokens', None)
             text = (response.choices[0].message.content or '').strip()
             return text, used, time.perf_counter() - start
         except (APIConnectionError, APIStatusError) as error:
@@ -650,13 +653,38 @@ def _reason_candidate_prompt(goal, env):
     return json.dumps({'instruction': goal['instruction'], 'candidates': candidates}, ensure_ascii=False)
 
 
+def evaluation_env(products, cfg):
+    """Use the same search configuration for every agent and prompt preview."""
+    return WebShopEnv(products, results_limit=cfg['results_limit'], search_features=cfg.get('search_features', ()))
+
+
+def _evaluation_query(goal, env):
+    """Derive the one-shot query from the public request."""
+    return query_from_instruction(goal['instruction'], normalize='normalization' in env.search_features)
+
+
+def _logged_model_call(client, system, prompt, cfg, entry, trace):
+    """Optionally retain prompts for auditing, including the last attempted call on error."""
+    entry['prompt_chars'] = len(system) + len(prompt)
+    if cfg.get('capture_prompts'):
+        entry['model_input'] = {'system': system, 'user': prompt}
+    try:
+        reply, tokens, seconds = ask_model(client, system, prompt, cfg, usage_record=entry)
+    except ModelRequestError as error:
+        entry['model_error'] = str(error)
+        error.trace = trace + [entry]
+        raise
+    entry['model_tokens'] = tokens
+    return reply, tokens, seconds
+
+
 def format_agent_prompt(mode, goal, products, cfg):
     """Show the system prompt and first user message for a local example, without an API call."""
     system = _agent_system(mode)
-    env = WebShopEnv(products, results_limit=cfg['results_limit'])
+    env = evaluation_env(products, cfg)
     env.reset(goal)
     if mode == 'Reason-only':
-        query = query_from_instruction(goal['instruction'])
+        query = _evaluation_query(goal, env)
         env.step(f'search[{query}]')
         user = _reason_candidate_prompt(goal, env) if env.results else 'No model call: the search found no listings.'
     else:
@@ -667,16 +695,18 @@ def format_agent_prompt(mode, goal, products, cfg):
 def reason_only_episode(goal, client, cfg, products):
     """Make one model choice from a fixed set of search results, with no feedback loop."""
     method = 'Reason-only'
-    env = WebShopEnv(products, results_limit=cfg['results_limit'])
+    env = evaluation_env(products, cfg)
     env.reset(goal)
-    query = query_from_instruction(goal['instruction'])
+    query = _evaluation_query(goal, env)
     env.step(f'search[{query}]')
+    env.history[-1]['result_ids'] = list(env.results)
     if not env.results:
         return _episode_summary(env, method, goal, 'no_results', env.history)
 
     system = _agent_system(method)
     prompt = _reason_candidate_prompt(goal, env)
-    response, tokens, seconds = ask_model(client, system, prompt, cfg)
+    search_entry = env.history[-1]
+    response, tokens, seconds = _logged_model_call(client, system, prompt, cfg, search_entry, env.history[:-1])
     env.history[-1]['model_choice'] = response
     try:
         choice = json.loads(response)
@@ -767,7 +797,7 @@ def model_episode(goal, mode, client, cfg, products):
     if mode == 'Reason-only':
         return reason_only_episode(goal, client, cfg, products)
 
-    env = WebShopEnv(products, results_limit=cfg['results_limit'])
+    env = evaluation_env(products, cfg)
     env.reset(goal)
     observation = env.observation()
     memory = ShoppingMemory()
@@ -775,8 +805,10 @@ def model_episode(goal, mode, client, cfg, products):
     trace = []
     system_prompt = _agent_system(mode)
     for step in range(1, cfg['max_steps'] + 1):
-        prompt = memory.prompt(goal, observation, trace, cfg['max_steps'] - step + 1)
-        raw, used, latency = ask_model(client, system_prompt, prompt, cfg)
+        remaining = cfg['max_steps'] - step + 1
+        prompt = memory.prompt(goal, observation, trace, remaining)
+        entry = {'step': step, 'remaining_turns': remaining, 'listing_before': env.current}
+        raw, used, latency = _logged_model_call(client, system_prompt, prompt, cfg, entry, trace)
         seconds += latency
         if used is None:
             usage_seen = False
@@ -795,8 +827,7 @@ def model_episode(goal, mode, client, cfg, products):
             env.steps += 1
         obs, repeated, opened = memory.observe(action, previous_page, env, obs, valid)
         observation = shorten_observation(obs, cfg['observation_chars'])
-        entry = {
-            'step': step,
+        entry.update({
             'thought': thought,
             'model_output': raw,
             'action': action,
@@ -804,7 +835,13 @@ def model_episode(goal, mode, client, cfg, products):
             'valid': valid,
             'repeated_search': repeated,
             'opened_listing': opened,
-        }
+            'page_before': previous_page,
+            'page_after': env.page,
+            'listing_after': env.current,
+            'selected_options': dict(env.selected),
+        })
+        if valid and action.startswith('search['):
+            entry['result_ids'] = list(env.results)
         trace.append(entry)
         if done:
             status = 'finished'

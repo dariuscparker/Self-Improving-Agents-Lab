@@ -63,3 +63,21 @@ The GPU check now reports the kernel’s Python path and directory when the devi
 **Status** — Setup now reports the helper path it uses and explains how to load the current local version in Colab.
 
 The Colab setup cell requested `03_react/helpers/webshop_setup.py`. The GitHub fallback still had the flat helper layout, so cloning it could not satisfy the new import. Setup now checks for an uploaded package before cloning and names the missing path when the published branch is older. Uploading the current `03_react/helpers/` folder to the active Colab server gives the notebook the same code as the local checkout. [Upload instructions](README.md#use-a-local-helper-version-in-colab)
+
+## 2026-11-29 · SYN-04961 reference listing fell outside the visible results
+
+**Status** — Offline triage complete. Fixes and live comparisons are planned.
+
+The reference listing was present in the catalog and earned full reward on checkout. None of the eight reported queries surfaced it in the five visible results. The strongest query ranked it sixth. The audit also reproduced false reward credit for a negated attribute. [Audit evidence and fix plan](webshop_audit.md)
+
+## 2026-11-29 · Retrieval and reward validation
+
+**Status** — Offline ablations and independent reward tests passed. Live development comparisons are pending.
+
+On 80 frozen development requests, normalization plus attribute and option indexing improved Hit@5 from 72/80 to 78/80. A limit of ten reached 80/80, and larger limits added input tokens without recovering more references. The corrected scorer rejects negated attribute evidence. Its all-task reference audit flagged 141 synthetic requests whose reference purchases no longer earn full reward, including requests that contradict descriptions. Those task IDs were retained. [Measurements and benchmark comparison](webshop_audit.md#offline-implementation-and-results--november-29-2026)
+
+## 2026-11-29 · Source review of flagged synthetic requests
+
+**Status** — All 141 cases reviewed and wording-variation tests added. The live smoke is blocked by the lack of an accessible CUDA runtime here.
+
+The shortfalls came from explicit source contradictions, ambiguous box-spring wording, and the difference between a shopper’s purpose and a product attribute. All original requests are retained. The catalog probe found no alternative that satisfies the flagged requests under the current scorer. [Source review and live gate](webshop_audit.md#follow-up--task-review-and-live-experiment-gate)

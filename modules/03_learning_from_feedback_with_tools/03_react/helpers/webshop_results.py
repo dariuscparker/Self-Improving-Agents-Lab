@@ -30,12 +30,14 @@ import requests
 
 from . import helpers as webshop
 from .webshop_display import LocalEvaluationDisplay, episode_actions
+from .webshopenv import SEARCH_FEATURES
 
 SOURCE_DIR = Path(__file__).resolve().parent
 MODULE_DIR = SOURCE_DIR.parent
 LOCAL_RESULTS_DIR = MODULE_DIR / 'results' / 'local'
 LEGACY_LOCAL_RESULTS_DIR = MODULE_DIR / 'react_webshop_results' / 'local'
 METHODS = ('Act', 'Reason-only', 'ReAct')
+REWARD_POLICY = 'confirmed-phrase-v3'
 LOCAL_PROGRESS_INTERVAL = 60
 DEVELOPMENT_COUNT = 20
 SAMPLE_SYNTHETIC = 20
@@ -79,11 +81,13 @@ def _homework_task_sets(candidates, *, expanded):
     }
 
 
-def practice_checkout_table(request, catalog, *, results_limit):
+def practice_checkout_table(request, catalog, *, results_limit, search_features=()):
     """Summarize one scripted checkout while using the simulator's actual scores."""
     # The shared practice script prints a transcript. This notebook displays a table instead.
     with redirect_stdout(StringIO()):
-        store = webshop.run_practice_checkout(request, catalog, results_limit=results_limit)
+        store = webshop.run_practice_checkout(
+            request, catalog, results_limit=results_limit, search_features=search_features,
+        )
 
     product = store.products.get(store.current)
     receipt = store.history[-1]
@@ -118,21 +122,6 @@ def run_manifest(task_sets, provider, config):
     }
 
 
-def _same_checkpoint_manifest(saved, current):
-    """Allow compatible local checkpoints and verify every other field."""
-    if saved == current:
-        return True
-    hashes = current.get('sha256', {})
-    if hashes.get('helpers.py') != 'a218a72305f9b67803cc414c6435643ae0ffd9ee08a2d2d5fedfc1d7c1cad45e':
-        return False
-    # These revisions differ only in packaging and unused options for hosted runs.
-    prior_hashes = (
-        '8eefb17bf34aa078ea26d00b1694b3c8d0151e8ddd08f2e5c9313da1693c6304',
-        'abb80611d4776ae1e67c4a1bea8f9a77a60e23beee8b34add4ec867b7ea5e3ad',
-    )
-    return any(saved == {**current, 'sha256': {**hashes, 'helpers.py': digest}} for digest in prior_hashes)
-
-
 def _run_episode(goal, method, client, config, catalog):
     """Keep model failures separate from bugs and shopping-policy failures."""
     try:
@@ -141,7 +130,7 @@ def _run_episode(goal, method, client, config, catalog):
         return {
             'id': goal['id'], 'instruction': goal['instruction'], 'method': method,
             'status': 'api_error', 'error': str(error), 'reward': None,
-            'exact_match': None, 'trace': [], 'target_id': goal['target_id'],
+            'exact_match': None, 'trace': getattr(error, 'trace', []), 'target_id': goal['target_id'],
         }, error.stop_run
 
 
@@ -206,7 +195,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_f
         if record is None:
             connection.execute('INSERT INTO run VALUES (?)', (json.dumps(manifest),))
             connection.commit()
-        elif not _same_checkpoint_manifest(json.loads(record[0]), manifest):
+        elif json.loads(record[0]) != manifest:
             raise ValueError('The checkpoint belongs to different data, settings, or code.')
 
         existing = {ordering: json.loads(row) for ordering, row in connection.execute(
@@ -255,6 +244,9 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_f
             _export(connection, output, manifest)
             return
 
+        call_budget = sum(1 if method == 'Reason-only' else config['max_steps']
+                          for _, (_, method, _) in remaining)
+        print(f'Maximum model calls for remaining episodes: {call_budget} before retries.', flush=True)
         if local_display is not None:
             report(methods[0], 'Preparing the local model', show=True)
         try:
@@ -782,19 +774,35 @@ def _navigation_counts(trace):
     return searches, repeats, len(opened)
 
 
+def evaluation_config(config, *, max_steps=None, results_limit=None, search_features=(), capture_prompts=False):
+    """Version the scorer and keep each controlled treatment in its own checkpoint."""
+    settings = {
+        **config, 'reward_policy': REWARD_POLICY, 'navigation_policy': webshop.GUIDED_NAVIGATION_POLICY,
+        'search_features': [name for name in SEARCH_FEATURES if name in search_features],
+        'capture_prompts': capture_prompts, 'trace_version': 2,
+    }
+    if set(search_features).difference(SEARCH_FEATURES):
+        raise ValueError(f'Unknown search feature in {search_features!r}.')
+    if max_steps is not None:
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError('MAX_STEPS must be a positive integer.')
+        settings['max_steps'] = max_steps
+    if results_limit is not None:
+        if type(results_limit) is not int or results_limit < 1:
+            raise ValueError('RESULTS_LIMIT must be a positive integer.')
+        settings['results_limit'] = results_limit
+    return settings
+
+
 class WebShopExperiment:
     """Prepare and run the local notebook experiment."""
 
-    def __init__(self, total_requests=25, human_requests=5, *, model, max_steps=None, client_factory=None):
+    def __init__(self, total_requests=25, human_requests=5, *, model, max_steps=None,
+                 results_limit=None, search_features=(), capture_prompts=False, client_factory=None):
         """Select the requests and configure the local model."""
-        config = local_model_config(model)
-        original_config = config.copy()
-        # The protocol and budget affect the run identity and saved scores.
-        config['navigation_policy'] = webshop.GUIDED_NAVIGATION_POLICY
-        if max_steps is not None:
-            if type(max_steps) is not int or max_steps < 1:
-                raise ValueError('MAX_STEPS must be a positive integer.')
-            config['max_steps'] = max_steps
+        original_config = local_model_config(model)
+        config = evaluation_config(original_config, max_steps=max_steps, results_limit=results_limit,
+                                   search_features=search_features, capture_prompts=capture_prompts)
         if type(total_requests) is not int or not 1 <= total_requests <= MAX_REQUESTS:
             raise ValueError(f'TOTAL_REQUESTS must be an integer from 1 to {MAX_REQUESTS}.')
         if type(human_requests) is not int or human_requests < 0:
@@ -814,7 +822,13 @@ class WebShopExperiment:
         }
 
         self.checkpoint_tasks = homework
-        self.original_local_run = LocalWebShopModel.for_evaluation(homework, original_config)
+        self.historical_runs = [
+            LocalWebShopModel.for_evaluation(homework, legacy_config)
+            for legacy_config in (
+                {**original_config, 'navigation_policy': webshop.GUIDED_NAVIGATION_POLICY},
+                original_config,
+            )
+        ]
         self.local_model = LocalWebShopModel.for_evaluation(homework, config)
         self.client_factory = client_factory or self.local_model.client
         self.checkpoint = self.local_model.run_dir / 'checkpoint.sqlite3'
@@ -832,6 +846,7 @@ class WebShopExperiment:
         """Show the purchase and score for one scripted request."""
         table = practice_checkout_table(
             self.practice_request, self.catalog, results_limit=self.local_model.config['results_limit'],
+            search_features=self.local_model.config['search_features'],
         )
         webshop.display_light_table(table)
 
@@ -869,15 +884,16 @@ class WebShopExperiment:
         """Display navigation from the active run or replay the original local checkpoint."""
         episodes_by_method = self.episodes
         if original:
-            run = self.original_local_run
-            checkpoint = run.run_dir / 'checkpoint.sqlite3' if run else None
-            if checkpoint is None or not checkpoint.is_file():
-                print('The original local checkpoint is unavailable in this runtime.')
-                return
-            episodes = saved_evaluation(
-                self.evaluation_sets, ('Act', 'ReAct'), run.config, checkpoint=checkpoint,
-            )
-            if episodes.empty:
+            for run in self.historical_runs:
+                checkpoint = run.run_dir / 'checkpoint.sqlite3'
+                episodes = saved_evaluation(
+                    self.evaluation_sets, ('Act', 'ReAct'), run.config, checkpoint=checkpoint,
+                )
+                if not episodes.empty:
+                    print(f'Historical diagnostics · legacy scorer with known false positives ({checkpoint}).')
+                    break
+            else:
+                print('No original Act-only or ReAct episodes are available in this runtime.')
                 return
             episodes_by_method = dict(tuple(episodes.groupby('method')))
 

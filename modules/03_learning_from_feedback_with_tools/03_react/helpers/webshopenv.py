@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from functools import lru_cache
 import math
 import re
 
@@ -23,10 +24,98 @@ def words(text):
     return re.findall(r'[a-z0-9]+', str(text).lower())
 
 
+# Treat each phrase as evidence within a single clause, with explicit negation taking priority.
+_CLAUSE_BOUNDARY = re.compile(r'[,;.!?]|\b(?:but|however|although)\b', re.I)
+_NEGATED_PREFIX = re.compile(
+    r"\b(?:no|not|non|without|never|lacks?|free of|isn t|aren t|doesn t (?:have|contain)|cannot be|can t be) "
+    r"(?:(?:a|an|any|the|fully|completely|entirely|very) ){0,2}$"
+)
+
+
+# Narrow equivalences let common listing wording count without fuzzy matching.
+_ATTRIBUTE_EQUIVALENCES = (
+    (re.compile(r'\b(?:can be )?washed in (?:a |the )?(?:washing )?machine\b|'
+                r'\bmachine (?:wash|washing|washed|washable)\b'), 'machine washable'),
+    (re.compile(r'\bsafe for (?:the )?dishwasher\b|\bdishwasher safe\b'), 'dishwasher safe'),
+    (re.compile(r'\bwater proof\b'), 'waterproof'),
+    (re.compile(r'\bwater (?:resistance|resistant)\b'), 'water resistant'),
+    (re.compile(r'\bshort slee(?:ved|ves|ve)\b'), 'short sleeve'),
+    (re.compile(r'\b(?:can be )?recharged\b'), 'rechargeable'),
+    (re.compile(r'\bpocket siz(?:e|ed)\b'), 'pocketsized'),
+    (re.compile(r'\bpockets\b'), 'pocket'),
+)
+
+
+@lru_cache(maxsize=8192)
+def _attribute_text(text):
+    """Normalize word boundaries and a small set of tested phrase variants."""
+    normalized = ' '.join(words(text))
+    for pattern, replacement in _ATTRIBUTE_EQUIVALENCES:
+        normalized = pattern.sub(replacement, normalized)
+    return normalized
+
+
+def _has_confirmed_attribute(attribute, evidence):
+    """Match whole contiguous words and reject explicitly negated or contradictory evidence."""
+    phrase = _attribute_text(attribute)
+    if not phrase:
+        return False
+    match_phrase = re.compile(rf'(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])')
+    label = r'[\W_]+'.join(map(re.escape, words(attribute)))
+    negated_label = re.compile(
+        rf'\b{label}(?:\s*:\s*(?:no|false|absent)\s*$|[- ]free\s*$|[-]free\b)',
+        re.I,
+    )
+    affirmative = False
+    for field in evidence:
+        for clause in _CLAUSE_BOUNDARY.split(field):
+            if negated_label.search(clause):
+                return False
+            label_value = re.fullmatch(r'(.+?)\s*:\s*(?:no|false|absent)\s*', clause.strip(), re.I)
+            if label_value and _attribute_text(label_value[1]) == phrase:
+                return False
+            normalized = _attribute_text(clause)
+            for match in match_phrase.finditer(normalized):
+                if _NEGATED_PREFIX.search(normalized[:match.start()]):
+                    return False
+                affirmative = True
+    return affirmative
+
+
+def unconfirmed_attributes(product, attributes):
+    """Return the requested phrases that the listing cannot affirm."""
+    evidence = (
+        product['title'], product['description'], product['category'],
+        product['product_category'], *product['attributes'],
+    )
+    return [attribute for attribute in attributes if not _has_confirmed_attribute(attribute, evidence)]
+
+
 def extract_price_limit(instruction):
     """Extract an explicit upper price constraint from a shopping instruction, if any."""
     match = _PRICE_LIMIT_RE.search(str(instruction or ''))
     return float(match.group(1)) if match else None
+
+
+# Independent retrieval switches keep each change measurable against the original ranker.
+SEARCH_FEATURES = ('normalization', 'attributes', 'options')
+_EXTENDED_BUDGET = re.compile(r'\b(?:with a maximum price of|up to|no more than)\s*\$?\s*[\d,.]+', re.I)
+_COMPOUNDS = (
+    (re.compile(r'\bt[ -]?shirts?\b'), 'tshirt'),
+    (re.compile(r'\bsweat[ -]?shirts?\b'), 'sweatshirt'),
+    (re.compile(r'\bwater[ -]?proof\b'), 'waterproof'),
+    (re.compile(r'\bnon[ -]?stick\b'), 'nonstick'),
+    (re.compile(r'\b(\d+)\s*[- ]?\s*inches?\b'), r'\1 inch'),
+)
+
+
+def search_words(text, normalize=False):
+    """Apply the same optional compound normalization to catalog fields and queries."""
+    if normalize:
+        text = str(text).casefold()
+        for pattern, replacement in _COMPOUNDS:
+            text = pattern.sub(replacement, text)
+    return words(text)
 
 
 class WebShopEnv:
@@ -37,10 +126,13 @@ class WebShopEnv:
     evaluates the purchase when the shopper selects `click[Buy Now]`.
     """
 
-    def __init__(self, products, results_limit=5):
+    def __init__(self, products, results_limit=5, *, search_features=()):
         """Store products by ID and build the search index for this catalog."""
         self.products = {p['id']: p for p in products}
         self.results_limit = results_limit
+        self.search_features = frozenset(search_features)
+        if self.search_features.difference(SEARCH_FEATURES):
+            raise ValueError(f'Unknown search feature in {search_features!r}.')
         # A shopper must start a request with reset() before taking an action.
         self.done = True
         self._build_search_index(products)
@@ -51,18 +143,27 @@ class WebShopEnv:
         doc_freq = Counter()
         self._doc_tokens = {}
         self._title_tokens = {}
+        self._title_text = {}
+        normalize = 'normalization' in self.search_features
         for p in products:
-            # Keep title words separate so the ranker can give them extra weight.
-            t_tokens = set(words(p['title']))
-            d_tokens = set(words(f"{p['title']} {p['category']} {p['product_category']} {p['description']}"))
-            self._title_tokens[p['id']] = t_tokens
-            self._doc_tokens[p['id']] = d_tokens
-            doc_freq.update(d_tokens)
+            title_words = search_words(p['title'], normalize)
+            body = f"{p['title']} {p['category']} {p['product_category']} {p['description']}"
+            tokens = set(search_words(body, normalize))
+            if 'attributes' in self.search_features:
+                tokens.update(search_words(' '.join(p['attributes']), normalize))
+            if 'options' in self.search_features:
+                options = ' '.join(value for values in p['options'].values() for value in values)
+                tokens.update(search_words(options, normalize))
+            self._title_tokens[p['id']] = set(title_words)
+            self._title_text[p['id']] = ' '.join(title_words) if normalize else p['title'].lower()
+            self._doc_tokens[p['id']] = tokens
+            doc_freq.update(tokens)
         self._idf = {tok: math.log((n_docs + 1) / (df + 1)) + 1.0 for tok, df in doc_freq.items()}
 
     def _search_rank(self, query):
         """Return the top product IDs by word overlap, favoring title matches."""
-        q_tokens = [t for t in words(query) if t not in _SEARCH_STOP] or words(query)
+        tokens = search_words(query, 'normalization' in self.search_features)
+        q_tokens = [token for token in tokens if token not in _SEARCH_STOP] or tokens
         if not q_tokens:
             return []
         q_set = set(q_tokens)
@@ -75,7 +176,7 @@ class WebShopEnv:
             title_hits = q_set & self._title_tokens[pid]
             score = sum(self._idf.get(t, 1.0) for t in overlap)
             score += 1.5 * sum(self._idf.get(t, 1.0) for t in title_hits)
-            if phrase and phrase in self.products[pid]['title'].lower():
+            if phrase and phrase in self._title_text[pid]:
                 score += 3.0
             # Negating the score puts the best matches first in an ascending sort.
             scored.append((-score, pid))
@@ -121,23 +222,8 @@ class WebShopEnv:
 
     def _score_purchase(self, product):
         """Return partial reward and exact match using the request's scoring criteria."""
-        # Match requested attributes against the listing text and product metadata.
-        haystack = ' '.join([
-            product['title'],
-            product['description'],
-            product['category'],
-            product['product_category'],
-            ' '.join(product['attributes']),
-        ]).lower()
-        hay_words = set(words(haystack))
-
         target_attrs = self.goal.get('target_attributes') or []
-        attr_hits = 0
-        for attr in target_attrs:
-            attr_l = attr.lower()
-            attr_toks = set(words(attr_l))
-            if attr_l in haystack or (attr_toks and attr_toks <= hay_words):
-                attr_hits += 1
+        attr_hits = len(target_attrs) - len(unconfirmed_attributes(product, target_attrs))
 
         req_opts = self.goal.get('required_options') or {}
         opt_hits = sum(
@@ -237,7 +323,9 @@ class WebShopEnv:
         return message, reward, done, {'valid': valid, 'page': self.page, 'exact_match': exact_match}
 
 
-def query_from_instruction(instruction):
+def query_from_instruction(instruction, *, normalize=False):
     """Turn a shopping request into a query by removing budget phrases and filler words."""
     cleaned = _PRICE_LIMIT_RE.sub('', str(instruction or ''))
-    return ' '.join(tok for tok in words(cleaned) if tok not in _SEARCH_STOP)
+    if normalize:
+        cleaned = _EXTENDED_BUDGET.sub('', cleaned)
+    return ' '.join(token for token in search_words(cleaned, normalize) if token not in _SEARCH_STOP)

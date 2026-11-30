@@ -214,7 +214,7 @@ class WebShopTests(unittest.TestCase):
             with self.subTest(method=method):
                 prompts = []
 
-                def reply(_client, system, prompt, _config):
+                def reply(_client, system, prompt, _config, **_usage):
                     turn = len(prompts)
                     prompts.append(prompt)
                     self.assertNotIn(goal['target_id'], prompt)
@@ -351,14 +351,20 @@ class WebShopTests(unittest.TestCase):
         self.assertEqual(results._completion_metrics(episodes.iloc[:1], 1)[overall], '1.000')
         self.assertEqual(results._completion_metrics(episodes.iloc[:1], 1)[incomplete], '—')
 
-    def test_previous_local_manifest_is_compatible(self):
-        """A cleanup-only revision can resume the same requests and settings."""
-        current = results.run_manifest({}, 'local', results.CONFIG)
-        saved = json.loads(json.dumps(current))
-        saved['sha256']['helpers.py'] = 'abb80611d4776ae1e67c4a1bea8f9a77a60e23beee8b34add4ec867b7ea5e3ad'
-        self.assertTrue(results._same_checkpoint_manifest(saved, current))
-        saved['config']['max_steps'] += 1
-        self.assertFalse(results._same_checkpoint_manifest(saved, current))
+    def test_reward_and_search_revisions_use_separate_checkpoints(self):
+        """Changing scoring, result limits, or action budgets cannot reuse old scores."""
+        model = 'https://huggingface.co/example/weights/resolve/main/model.gguf'
+        old = {**results.local_model_config(model), 'navigation_policy': helpers.GUIDED_NAVIGATION_POLICY}
+        settings = [
+            old,
+            results.evaluation_config(old),
+            results.evaluation_config(old, results_limit=10),
+            results.evaluation_config(old, max_steps=20),
+            results.evaluation_config(old, search_features=('options',)),
+        ]
+        paths = {results.LocalWebShopModel(config).run_dir.name for config in settings}
+        self.assertEqual(len(paths), len(settings))
+        self.assertEqual(settings[1]['reward_policy'], results.REWARD_POLICY)
 
 
 if __name__ == '__main__':

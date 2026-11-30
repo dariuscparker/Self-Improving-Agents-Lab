@@ -1,4 +1,4 @@
-"""Execute the active WebShop notebooks in fresh kernels with simulated inference."""
+"""Execute the active WebShop notebooks in fresh kernels with live stages disabled."""
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -26,36 +26,20 @@ def run():
                 if cell.cell_type != "code":
                     continue
                 if name == LOCAL_NOTEBOOK and cell.id == "experiment-setup":
-                    # Exercise the real agent and checkpoint code with a deterministic client.
+                    # Run All must stop short of every live stage.
                     cell.source += """
-from types import SimpleNamespace
-import os
+def fail_if_live(*args, **kwargs):
+    raise AssertionError("Run All tried to start live inference.")
 
-# Keep the smoke test entirely in its temporary notebook checkout.
-os.environ["WEBSHOP_CHECKPOINT_DIR"] = str(Path.cwd() / "results" / "test")
-
-def simulated_reply(**request):
-    system = request["messages"][0]["content"]
-    text = '{}' if system.startswith('Choose a product') else 'Action: search[unfindableproduct]'
-    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
-
-def simulated_client():
-    return SimpleNamespace(
-        close=lambda: None,
-        chat=SimpleNamespace(completions=SimpleNamespace(create=simulated_reply)),
-    )
-
-experiment = results_io.WebShopExperiment(
-    total_requests=TOTAL_REQUESTS, human_requests=HUMAN_REQUESTS, model=LOCAL_MODEL_URL,
-    max_steps=MAX_STEPS, client_factory=simulated_client,
-)
+audit.run_live_smoke = fail_if_live
+audit.run_development_comparison = fail_if_live
+experiment.evaluate = fail_if_live
 """
                 compile(cell.source, name, "exec")
             if name == LOCAL_NOTEBOOK:
                 notebook.cells.append(nbformat.v4.new_code_cell(
-                    "assert len(experiment.episodes) == 3\n"
-                    "assert all(len(rows) == TOTAL_REQUESTS for rows in experiment.episodes.values())\n"
-                    "assert len(list((experiment.local_model.run_dir / 'traces').glob('*.txt'))) == 3\n"
+                    "assert RUN_EXPERIMENT is None\n"
+                    "assert not experiment.episodes\n"
                 ))
             NotebookClient(
                 notebook, timeout=120, kernel_name="python3",
