@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from itertools import product
 import json
-import os
 from pathlib import Path
 from random import Random
 import re
@@ -13,7 +12,7 @@ import time
 import pandas as pd
 import requests
 
-from webshopenv import WebShopEnv, extract_price_limit, query_from_instruction
+from .webshopenv import WebShopEnv, extract_price_limit, query_from_instruction
 
 WEBSHOP_BASE_URL = (
     'https://huggingface.co/datasets/'
@@ -26,13 +25,14 @@ WEBSHOP_FILES = (
 )
 
 WEBSHOP_SEED = 233
+GUIDED_NAVIGATION_POLICY = "guided-v1"
 
 # Notebook setup and dataset loading
 
 
 def _webshop_data_dir(data_dir):
     """Resolve the dataset cache path, defaulting to the directory beside this module."""
-    return Path(__file__).resolve().parent / 'data' if data_dir is None else Path(data_dir)
+    return Path(__file__).resolve().parents[1] / 'data' if data_dir is None else Path(data_dir)
 
 
 def download_webshop_data(data_dir=None, base_url=WEBSHOP_BASE_URL, files=WEBSHOP_FILES):
@@ -292,49 +292,6 @@ def prepare_experiment_task_sets(
 # Dataset joins and exploration
 
 
-def compute_dataset_alignment(raw_products, raw_instructions):
-    """Return deterministic alignment counts between the 1k catalog and human instructions."""
-    catalog_asins = {str(p.get('asin', '')).strip() for p in raw_products if p.get('asin')}
-    instruction_asins = {str(k).strip() for k in raw_instructions.keys()}
-    matched = sorted(catalog_asins & instruction_asins)
-    missing = sorted(catalog_asins - instruction_asins)
-    return {
-        'catalog_asins': len(catalog_asins),
-        'instruction_asins_total': len(instruction_asins),
-        'matched_asins': matched,
-        'missing_asins': missing,
-    }
-
-
-def connect_webshop_data(products, attributes, matched_instructions):
-    """Join matched requests to catalog details and optional product metadata by ASIN."""
-    assert products['asin'].is_unique, 'Expected unique product ASINs'
-    assert attributes['asin'].is_unique, 'Expected unique attribute ASINs'
-
-    product_columns = [
-        'asin', 'name', 'category', 'product_category', 'pricing',
-        'full_description', 'customization_options',
-    ]
-    attribute_columns = attributes[['asin', 'attributes', 'instruction']].rename(
-        columns={'attributes': 'product_attributes', 'instruction': 'template_instruction'}
-    )
-    connected = (
-        matched_instructions
-        .merge(products[product_columns], on='asin', how='inner')
-        .merge(attribute_columns, on='asin', how='left')
-    )
-    assert len(connected) == len(matched_instructions), 'Expected a catalog product for every matched request'
-    return connected
-
-
-def build_matched_human_frame(products, attributes, instructions):
-    """Join every human request with a reference product in the small catalog."""
-    catalog = pd.DataFrame(products)
-    metadata = product_attributes_frame(attributes)
-    matched = match_catalog_requests(flatten_human_requests(instructions), catalog)
-    return connect_webshop_data(catalog, metadata, matched)
-
-
 def product_attributes_frame(attributes):
     """Turn attribute records keyed by product ID into rows with an ASIN column."""
     return pd.DataFrame.from_dict(attributes, orient='index').rename_axis('asin').reset_index()
@@ -352,13 +309,6 @@ def flatten_human_requests(instructions):
 def match_catalog_requests(requests_frame, catalog):
     """Keep human requests whose reference products are in the catalog."""
     return requests_frame.loc[requests_frame['asin'].isin(catalog['asin'])].copy()
-
-
-def load_webshop_experiment_data(data_dir=None):
-    """Load the shared WebShop files and build the experiment's joined request table."""
-    products, attributes, instructions = load_webshop_raw(download_webshop_data(data_dir))
-    connected = build_matched_human_frame(products, attributes, instructions)
-    return products, attributes, instructions, connected
 
 
 def summarize_catalog_quality(products, attributes, parsed_prices):
@@ -380,24 +330,6 @@ def summarize_catalog_quality(products, attributes, parsed_prices):
         {'metric': label, 'count': int(count), 'pct': round(100 * count / total, 1)}
         for label, count, total in metrics
     ])
-
-
-def print_instruction_summary(connected):
-    """Print instruction coverage, request lengths, and the number with options."""
-    per_asin = connected.groupby('asin').size()
-    word_counts = connected['instruction'].astype(str).str.split().str.len()
-    has_options = connected['instruction_options'].map(
-        lambda values: isinstance(values, list) and any(str(value or '').strip() for value in values)
-    )
-    print(
-        f'Matched instructions per ASIN (min / median / max): '
-        f'{per_asin.min()} / {per_asin.median():.1f} / {per_asin.max()}'
-    )
-    print(
-        f'Instruction word count (min / median / max): '
-        f'{word_counts.min()} / {word_counts.median():.1f} / {word_counts.max()}'
-    )
-    print(f'Matched instructions specifying shopper-requested options: {has_options.sum()}/{len(connected)}')
 
 
 # Notebook displays
@@ -427,13 +359,6 @@ table.webshop-light-table tbody tr:nth-child(even) { background-color: #f5f8fc; 
         'text/html': style + frame.to_html(classes='webshop-light-table', border=0),
         'text/plain': frame.to_string(),
     }, raw=True)
-
-
-def display_task_counts(development_tasks, evaluation_sets):
-    """Show the number of requests in each experiment split."""
-    rows = [{'Task set': 'Synthetic development', 'Requests': len(development_tasks)}]
-    rows.extend({'Task set': name, 'Requests': len(tasks)} for name, tasks in evaluation_sets.items())
-    display_light_table(pd.DataFrame(rows))
 
 
 def preview_synthetic_requests(tasks, limit=2):
@@ -510,37 +435,6 @@ def plot_catalog_overview(category_counts, parsed_prices):
     plt.show()
 
 
-def plot_searchable_catalog(products):
-    """Show the category mix and parsed prices for the simulator's listings."""
-    listings = pd.DataFrame(products, columns=['category', 'price'])
-    category_counts = listings.groupby('category').size().reset_index(name='count')
-    plot_catalog_overview(category_counts, listings['price'])
-
-
-# Catalog option checks
-
-
-def check_option_alignment(connected):
-    """Check whether each requested option value appears on its reference product."""
-    checks = []
-    for asin, requested, customization in connected[
-        ['asin', 'instruction_options', 'customization_options']
-    ].itertuples(index=False, name=None):
-        requested_values = [
-            str(option or '').strip().casefold() for option in requested
-            if str(option or '').strip()
-        ] if isinstance(requested, list) else []
-        if not requested_values:
-            continue
-        available = {value.casefold() for values in parse_customization_options(customization).values() for value in values}
-        checks.append({
-            'asin': asin,
-            'requested_options': requested,
-            'all_present_on_product': all(value in available for value in requested_values),
-        })
-    return pd.DataFrame(checks, columns=['asin', 'requested_options', 'all_present_on_product'])
-
-
 # Practice checkout
 
 
@@ -614,71 +508,11 @@ def parse_thought_and_action(raw):
     return thought, action
 
 
-# Hosted model access
+# Model client
 
 
-def _key_from_dotenv(names):
-    """Look up a provider key near the notebook and kernel without exporting secrets."""
-    notebook_dir = Path(__file__).resolve().parent
-    cwd = Path.cwd()
-    folders = dict.fromkeys((notebook_dir, *notebook_dir.parents[:3], cwd, *cwd.parents[:3]))
-    for base in folders:
-        env_path = base / '.env'
-        if not env_path.is_file():
-            continue
-        values = {}
-        for line in env_path.read_text(encoding='utf-8-sig').splitlines():
-            assignment = line.strip().removeprefix('export ')
-            name, separator, value = assignment.partition('=')
-            if separator and name.strip() in names:
-                values[name.strip()] = value.strip().strip('"').strip("'").strip()
-        for name in names:
-            if values.get(name):
-                return values[name]
-    return None
-
-
-def _api_key(provider):
-    """Find the selected provider's key in the environment, .env, or Colab Secrets."""
-    names = {
-        'groq': ('GROQ_API_KEY',),
-        'openai': ('OPENAI_API_KEY', 'OPENAI__API_KEY'),
-        'gemini': ('GEMINI_API_KEY',),
-    }.get(provider)
-    if names is None:
-        raise ValueError("Set MODEL_PROVIDER to 'groq', 'openai', or 'gemini'.")
-    for name in names:
-        key = os.getenv(name, '').strip()
-        if key:
-            return key
-    key = _key_from_dotenv(names)
-    if key:
-        return key
-    for name in names:
-        try:
-            from google.colab import userdata
-            key = userdata.get(name)
-        except Exception:
-            continue
-        if key:
-            return key
-    raise RuntimeError(f"Provide {' or '.join(names)} via .env, environment variables, or Colab Secrets.")
-
-
-def build_client(provider='groq'):
-    """Construct a chat client for Groq, OpenAI, or Gemini."""
-    from openai import OpenAI
-
-    key = _api_key(provider)
-    base_url = {
-        'groq': 'https://api.groq.com/openai/v1',
-        'gemini': 'https://generativelanguage.googleapis.com/v1beta/openai/',
-    }.get(provider)
-    return OpenAI(api_key=key, base_url=base_url, timeout=45.0, max_retries=0)
-
-
-class HostedModelError(RuntimeError):
-    """A hosted request failed after the allowed retries."""
+class ModelRequestError(RuntimeError):
+    """A model request failed after the allowed retries."""
 
     def __init__(self, message, *, stop_run=False):
         super().__init__(message)
@@ -707,15 +541,10 @@ def ask_model(client, system, prompt, cfg):
             return text, used, time.perf_counter() - start
         except (APIConnectionError, APIStatusError) as error:
             status = getattr(error, 'status_code', None)
-            daily_quota = status == 429 and any(
-                marker in str(error).lower() for marker in ('perday', 'per day', 'daily')
-            )
-            retryable = not daily_quota and (status is None or status in (408, 409, 429) or status >= 500)
+            retryable = status is None or status in (408, 409, 429) or status >= 500
             if not retryable or attempt == 2:
                 message = f'HTTP {status}' if status is not None else type(error).__name__
-                if daily_quota:
-                    message += ' (daily quota)'
-                raise HostedModelError(message, stop_run=daily_quota or status in (401, 403, 404)) from error
+                raise ModelRequestError(message, stop_run=status in (401, 403, 404)) from error
             retry_after = getattr(getattr(error, 'response', None), 'headers', {}).get('retry-after', '')
             delay = float(retry_after) if retry_after.replace('.', '', 1).isdigit() else 2 ** attempt
             time.sleep(min(60, max(1, delay)))
@@ -728,7 +557,6 @@ _REACT_EXAMPLE = (
     'Example:\n'
     'Instruction: i need a black wireless mouse under $30\n'
     'Observation: Shopping home. Available: search[query]\n'
-    'Thought: Search for wireless black mouse.\n'
     'Action: search[black wireless mouse]\n'
     'Observation: Search results. Click a bracketed product ID:\n'
     '[B001] Wired Gaming Mouse | $19.99 (electronics)\n'
@@ -740,10 +568,8 @@ _REACT_EXAMPLE = (
     'color: [silver] [black]\n'
     'Selected: {}\n'
     '[Description] [Buy Now] [Back to Results] [Back to Search]\n'
-    'Thought: Select the requested black color option before purchasing.\n'
     'Action: click[black]\n'
     'Observation: Selected color: black ...\n'
-    'Thought: Product is wireless, under $30, and black is selected. Buy now.\n'
     'Action: click[Buy Now]'
 )
 
@@ -776,13 +602,24 @@ _SHOPPING_RULES = (
 )
 _AGENT_INSTRUCTIONS = {
     'Act': 'Output only one "Action: ..." line per turn; do not include Thought or extra text.',
-    'ReAct': 'Before Action, write one concise "Thought:" line reasoning about the instruction and latest observation.',
+    'ReAct': (
+        'For a decision that needs planning or comparing listings, write one short Thought: line before Action. '
+        'For routine clicks, output only the Action line.'
+    ),
     'Reason-only': (
         'Choose a product and its options to satisfy the shopping request. '
         'Use only the candidates shown. Return a JSON object with an asin string '
         'and an options object mapping option names to listed values. Use {} for no options.'
     ),
 }
+
+
+_NAVIGATION_RULES = (
+    'Open a promising listing before issuing another search. Use the listing page to check its options. '
+    'If the results are unsuitable, change the product terms rather than repeating the same query. '
+    'Use the remaining turns to select the requested options and check out if a suitable listing is open. '
+    'Use the current page and visited listing IDs to decide what to inspect next.'
+)
 
 
 def agent_prompt_instructions(mode):
@@ -798,12 +635,7 @@ def _agent_system(mode):
     if mode == 'Reason-only':
         return instructions
     example = _REACT_EXAMPLE if mode == 'ReAct' else _ACT_EXAMPLE
-    return '\n\n'.join((_SHOPPING_RULES, instructions, example))
-
-
-def _interactive_history(goal, observation):
-    """Start the model's session history with the request and first store observation."""
-    return f"Instruction: {goal['instruction']}\nObservation: {observation}"
+    return '\n\n'.join((_SHOPPING_RULES, _NAVIGATION_RULES, instructions, example))
 
 
 def _reason_candidate_prompt(goal, env):
@@ -822,13 +654,13 @@ def format_agent_prompt(mode, goal, products, cfg):
     """Show the system prompt and first user message for a local example, without an API call."""
     system = _agent_system(mode)
     env = WebShopEnv(products, results_limit=cfg['results_limit'])
-    observation = env.reset(goal)
+    env.reset(goal)
     if mode == 'Reason-only':
         query = query_from_instruction(goal['instruction'])
         env.step(f'search[{query}]')
         user = _reason_candidate_prompt(goal, env) if env.results else 'No model call: the search found no listings.'
     else:
-        user = _interactive_history(goal, observation) + '\nNext step:'
+        user = ShoppingMemory().prompt(goal, env.observation(), [], cfg['max_steps'])
     return f'SYSTEM PROMPT\n{system}\n\nFIRST USER MESSAGE\n{user}'
 
 
@@ -880,19 +712,71 @@ def shorten_observation(observation, limit):
     return '\n'.join(lines)
 
 
+class ShoppingMemory:
+    """Remember the searches, visible result sets, and opened listings in one episode."""
+
+    def __init__(self):
+        self.queries = {}
+        self.result_sets = set()
+        self.opened = []
+        self.searches_since_opening = 0
+
+    def observe(self, action, previous_page, env, observation, valid):
+        """Flag a repeated search and give the model a concrete next decision."""
+        repeated = False
+        opened = None
+        if not valid:
+            observation += f'\nCurrent page:\n{env.observation()}'
+        elif action.startswith('search['):
+            query = action[len('search['):-1]
+            words = frozenset(re.findall(r'[a-z0-9]+', query.casefold()))
+            results = frozenset(env.results)
+            repeated = words in self.queries or results in self.result_sets
+            self.queries.setdefault(words, query)
+            self.result_sets.add(results)
+            self.searches_since_opening += 1
+            if repeated and results:
+                observation += ('\nThis search returned listings you have already seen. '
+                                'Open a promising listing now, or try different product terms if none fit.')
+            elif repeated:
+                observation += '\nThis search still returned no listings. Try different product terms.'
+            elif results and self.searches_since_opening >= 2:
+                observation += (f'\nYou have searched {self.searches_since_opening} times without opening a listing. '
+                                'Open a promising listing now to check its details and options.')
+        elif previous_page == 'results' and env.page == 'item':
+            opened = env.current
+            self.searches_since_opening = 0
+            if opened not in self.opened:
+                self.opened.append(opened)
+        return observation, repeated, opened
+
+    def prompt(self, goal, observation, trace, remaining):
+        """Keep the latest store feedback and recent decisions in view."""
+        queries = ', '.join(self.queries.values()) or 'None'
+        listings = ', '.join(self.opened) or 'None'
+        recent = '\n'.join(f"Turn {item['step']}: {item['model_output']}" for item in trace[-2:]) or 'None'
+        return (
+            f"Instruction: {goal['instruction']}\nTurns remaining, including this one: {remaining}\n"
+            f"Searches already tried: {queries}\nListing IDs inspected: {listings}\n"
+            f"Recent decisions:\n{recent}\nObservation: {observation}\nNext step:"
+        )
+
+
 def model_episode(goal, mode, client, cfg, products):
     """Run one live-model episode on `WebShopEnv`."""
     if mode == 'Reason-only':
         return reason_only_episode(goal, client, cfg, products)
 
     env = WebShopEnv(products, results_limit=cfg['results_limit'])
-    observation = env.reset(goal)
-    history = _interactive_history(goal, observation)
+    env.reset(goal)
+    observation = env.observation()
+    memory = ShoppingMemory()
     total_tokens, usage_seen, seconds, status = 0, True, 0.0, 'step_limit'
     trace = []
     system_prompt = _agent_system(mode)
     for step in range(1, cfg['max_steps'] + 1):
-        raw, used, latency = ask_model(client, system_prompt, history + '\nNext step:', cfg)
+        prompt = memory.prompt(goal, observation, trace, cfg['max_steps'] - step + 1)
+        raw, used, latency = ask_model(client, system_prompt, prompt, cfg)
         seconds += latency
         if used is None:
             usage_seen = False
@@ -900,6 +784,7 @@ def model_episode(goal, mode, client, cfg, products):
             total_tokens += used
         # The model supplies text. The simulator executes the parsed command.
         thought, action = parse_thought_and_action(raw)
+        previous_page = env.page
         if action:
             obs, _, done, info = env.step(action)
             valid = info['valid']
@@ -908,16 +793,19 @@ def model_episode(goal, mode, client, cfg, products):
             done, valid = False, False
             env.invalid += 1
             env.steps += 1
-        obs = shorten_observation(obs, cfg['observation_chars'])
-        trace.append({
+        obs, repeated, opened = memory.observe(action, previous_page, env, obs, valid)
+        observation = shorten_observation(obs, cfg['observation_chars'])
+        entry = {
             'step': step,
             'thought': thought,
             'model_output': raw,
             'action': action,
-            'observation': obs,
+            'observation': observation,
             'valid': valid,
-        })
-        history += f'\n{raw}\nObservation: {obs}'
+            'repeated_search': repeated,
+            'opened_listing': opened,
+        }
+        trace.append(entry)
         if done:
             status = 'finished'
             break
@@ -927,115 +815,7 @@ def model_episode(goal, mode, client, cfg, products):
     )
 
 
-# Evaluation and results
-
-
-def run_model_policies(goals, products, methods, client, cfg, *, task_set=None):
-    """Evaluate hosted-LLM policies (e.g. ['Act', 'ReAct']) on the same `goals`."""
-    goals = list(goals)
-    total = len(goals)
-    prefix = f'{task_set} | ' if task_set else ''
-    rows = []
-    for index, goal in enumerate(goals, start=1):
-        for method in methods:
-            label = 'Act-only' if method == 'Act' else method
-            print(f"{prefix}{label} | Starting {index}/{total} ({goal['id']})", flush=True)
-            try:
-                rows.append(model_episode(goal, method, client, cfg, products))
-            except HostedModelError as error:
-                print('  MODEL ERROR:', error, flush=True)
-                rows.append({
-                    'id': goal['id'],
-                    'instruction': goal['instruction'],
-                    'method': method,
-                    'status': 'api_error',
-                    'error': str(error),
-                    'reward': None,
-                    'exact_match': None,
-                })
-    if rows:
-        errors = sum(row['status'] == 'api_error' for row in rows)
-        print(f'{prefix}Finished {len(rows)} episode attempts. API errors: {errors}.', flush=True)
-    return pd.DataFrame(rows)
-
-
-def summarize(results):
-    """Aggregate accuracy, WebShop reward, steps, invalid actions, tokens, and latency."""
-    valid = results.loc[results['status'] != 'api_error'].assign(
-        full_reward=lambda rows: rows['reward'].eq(1.0),
-    )
-    return valid.groupby('method', as_index=False, sort=False).agg(
-        n=('reward', 'count'),
-        exact_match_rate=('exact_match', 'mean'),
-        full_reward_success_rate=('full_reward', 'mean'),
-        avg_webshop_reward=('reward', 'mean'),
-        avg_steps=('steps', 'mean'),
-        avg_invalid_actions=('invalid_actions', 'mean'),
-        avg_tokens=('tokens', 'mean'),
-        avg_latency_s=('latency_s', 'mean'),
-    )
-
-
-def run_webshop_comparison(task_sets, products, methods, client, cfg):
-    """Return individual episodes and per-split scores for the same agent methods."""
-    results = pd.concat([
-        run_model_policies(goals, products, methods, client, cfg, task_set=label).assign(task_set=label)
-        for label, goals in task_sets.items()
-    ], ignore_index=True)
-    # Count every attempt, then calculate shopping scores from completed API calls.
-    attempts = results.assign(api_error=results['status'].eq('api_error'))
-    coverage = attempts.groupby(['task_set', 'method'], sort=False).agg(
-        episodes=('id', 'size'), api_errors=('api_error', 'sum'),
-    ).reset_index()
-    scored = results.loc[~attempts['api_error']]
-    if scored.empty:
-        return results, coverage
-
-    scores = pd.concat([
-        summarize(group).assign(task_set=label)
-        for label, group in scored.groupby('task_set', sort=False)
-    ], ignore_index=True)
-    return results, coverage.merge(scores, on=['task_set', 'method'], how='left')
-
-
-def run_hosted_webshop_comparison(task_sets, products, methods, provider, cfg):
-    """Validate the model choice and run the supplied task sets with the selected provider."""
-    if not cfg['model'].strip():
-        raise ValueError('Set MODEL_NAME in the experiment settings cell.')
-    client = build_client(provider)
-    return run_webshop_comparison(task_sets, products, methods, client, cfg)
-
-
-def run_and_display_evaluation(
-    task_sets, products, methods, provider, cfg, *, enabled, show_traces=False,
-):
-    """Run the requested evaluation and display its summary and optional traces."""
-    if not enabled:
-        print('The live development example is off.' if show_traces else 'Held-out evaluation is off.')
-        return None, None
-
-    episodes, summary = run_hosted_webshop_comparison(task_sets, products, methods, provider, cfg)
-    display_light_table(summary.round(3))
-    if show_traces:
-        for episode in episodes.to_dict('records'):
-            print(format_trace(episode, max_obs_chars=220), end='\n\n')
-    return episodes, summary
-
-
-def display_held_out_results(agent_summaries):
-    """Combine available summaries and report which agent cells are still pending."""
-    available = [summary for summary in agent_summaries.values() if summary is not None]
-    if not available:
-        print('No held-out results yet. Enable RUN_LIVE_EVALUATION and run an agent’s evaluation cell.')
-        return pd.DataFrame()
-
-    results = pd.concat(available, ignore_index=True)
-    results['method'] = results['method'].replace({'Act': 'Act-only'})
-    display_light_table(results.round(3))
-    pending = [name for name, summary in agent_summaries.items() if summary is None]
-    if pending:
-        print('Awaiting results for ' + ', '.join(pending) + '.')
-    return results
+# Trace formatting
 
 
 def format_trace(row, max_obs_chars=240):

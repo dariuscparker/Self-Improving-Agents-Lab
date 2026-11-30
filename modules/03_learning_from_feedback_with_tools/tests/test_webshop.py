@@ -3,6 +3,8 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 import os
+import sqlite3
+import subprocess
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -14,23 +16,13 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '03_react'))
-import helpers
-from webshopenv import WebShopEnv
-import webshop_results as results
+from helpers import helpers
+from helpers.webshopenv import WebShopEnv
+from helpers import webshop_results as results
 
 
 class WebShopTests(unittest.TestCase):
     """Cover the pieces that connect stored tasks, model choices, and evaluation."""
-
-    def test_option_audit_uses_explicit_shopper_options(self):
-        """Product annotations can contain choices that the shopper did not request."""
-        connected = pd.DataFrame([{
-            'asin': 'nuts', 'options': ['Flavor: Pecan', 'Size: unavailable'],
-            'instruction_options': ['  PECAN '], 'customization_options': {'flavor': 'Pecan'},
-        }])
-        checks = helpers.check_option_alignment(connected)
-        self.assertEqual(checks.loc[0, 'requested_options'], ['  PECAN '])
-        self.assertTrue(checks.loc[0, 'all_present_on_product'])
 
     def test_blank_requested_attributes_remain_blank(self):
         """General product metadata stays out of human task requirements."""
@@ -80,16 +72,8 @@ class WebShopTests(unittest.TestCase):
         _, reward, done, details = store.step('click[Buy Now]')
         self.assertTrue(done)
         self.assertEqual((reward, details['exact_match']), (1, 0))
-        summary = helpers.summarize(pd.DataFrame([
-            dict(status='finished', method='Act', reward=reward, exact_match=0, steps=4,
-                 invalid_actions=0, tokens=50, latency_s=1),
-            dict(status='api_error', method='Act'),
-        ]))
-        self.assertEqual(summary.loc[0, 'n'], 1)
-        self.assertEqual(summary.loc[0, 'full_reward_success_rate'], 1)
-
     def test_checkpoint_resumes_only_provider_errors(self):
-        """A resume keeps scored episodes and replaces failed provider attempts."""
+        """A resume keeps scored episodes and replaces failed model attempts."""
         task_sets = {'test': [{'id': 'test'}]}
         def episode(goal, method, client, config, catalog):
             status = 'api_error' if method == 'ReAct' else 'finished'
@@ -98,13 +82,11 @@ class WebShopTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             path = Path(temporary)
             manifest = {'methods': list(results.METHODS), 'task_ids': {'test': ['test']}}
-            kwargs = dict(checkpoint=path / 'resume.sqlite', output=path, workers=2, minimum_interval=0)
+            kwargs = dict(checkpoint=path / 'resume.sqlite', output=path, config=results.CONFIG, client_factory=MagicMock())
             with patch.object(results, 'run_manifest', return_value=manifest), \
-                    patch.object(helpers, 'build_client', return_value=MagicMock()), \
                     patch.object(results, '_run_episode', side_effect=episode):
                 results.run_checkpointed(task_sets, [], **kwargs)
             with patch.object(results, 'run_manifest', return_value=manifest), \
-                    patch.object(helpers, 'build_client', return_value=MagicMock()), \
                     patch.object(results, '_run_episode', return_value=(
                         {'id': 'test', 'method': 'ReAct', 'status': 'finished', 'trace': []}, False,
                     )) as attempt:
@@ -135,7 +117,7 @@ class WebShopTests(unittest.TestCase):
                 patch.object(results, 'run_manifest', return_value=manifest), \
                 patch.object(results, '_run_episode', side_effect=episode):
             first = results.LocalWebShopModel.for_evaluation(tasks, config)
-            options = dict(workers=1, methods=['ReAct'], provider='local', client_factory=MagicMock())
+            options = dict(config=config, methods=['ReAct'], client_factory=MagicMock())
             with self.assertRaises(KeyboardInterrupt):
                 results.run_checkpointed(tasks, [], checkpoint=first.run_dir / 'checkpoint.sqlite3',
                                          output=first.run_dir, **options)
@@ -148,6 +130,34 @@ class WebShopTests(unittest.TestCase):
                                      output=restarted.run_dir, **options)
             self.assertEqual(results.read_saved_episodes(restarted.run_dir)['id'].tolist(), ['one', 'two'])
             self.assertEqual(attempts, ['one', 'two', 'two'])
+
+    def test_gpu_probe_accepts_a100_and_wsl_driver_path(self):
+        """An A100 is supported, including when WSL's utility directory is absent from PATH."""
+        wsl_smi = '/usr/lib/wsl/lib/nvidia-smi'
+        for executable, expected in (('/usr/bin/nvidia-smi', '/usr/bin/nvidia-smi'), (None, wsl_smi)):
+            with self.subTest(executable=executable), \
+                    patch.object(results.platform, 'release', return_value='microsoft-standard-WSL2'), \
+                    patch.object(results, 'which', return_value=executable), \
+                    patch.object(results.Path, 'is_file', return_value=True), \
+                    patch.object(results.subprocess, 'check_output', return_value='NVIDIA A100, 8.0\n') as query, \
+                    redirect_stdout(StringIO()) as output:
+                self.assertEqual(results._cuda_architecture(), '80')
+                self.assertIn('NVIDIA A100', output.getvalue())
+                self.assertEqual(query.call_args.args[0][0], expected)
+
+    def test_gpu_probe_explains_wrong_kernel_or_driver_error(self):
+        """A missing utility identifies WSL, and a failing utility preserves its diagnostic."""
+        with patch.object(results.platform, 'release', return_value='microsoft-standard-WSL2'), \
+                patch.object(results, 'which', return_value=None), \
+                patch.object(results.Path, 'is_file', return_value=False), \
+                self.assertRaisesRegex(RuntimeError, 'WSL kernel.*Select Kernel.*L4'):
+            results._cuda_architecture()
+
+        driver_error = subprocess.CalledProcessError(1, ['nvidia-smi'], output='NVIDIA driver unavailable')
+        with patch.object(results, 'which', return_value='/usr/bin/nvidia-smi'), \
+                patch.object(results.subprocess, 'check_output', side_effect=driver_error), \
+                self.assertRaisesRegex(RuntimeError, 'NVIDIA driver unavailable'):
+            results._cuda_architecture()
 
     def test_local_startup_timeout_allows_progress_but_bounds_stalls(self):
         """A progressing server gets more time while silent or exited servers report a clear error."""
@@ -186,84 +196,100 @@ class WebShopTests(unittest.TestCase):
                         results._wait_for_local_server(process, 'http://127.0.0.1:8080', log)
                         self.assertEqual(now, ready_after)
 
-    def test_saved_coverage_keeps_missing_and_errored_requests_separate(self):
-        """An unattempted request and a provider error contribute no score."""
-        tasks = {'Human-written': [{'id': 'one'}, {'id': 'two'}, {'id': 'three'}]}
-        episodes = pd.DataFrame([
-            {'task_set': 'Human-written', 'method': 'Act', 'status': 'api_error', 'id': 'one'},
-            {'task_set': 'Human-written', 'method': 'Act', 'status': 'finished', 'id': 'two',
-             'reward': 1, 'exact_match': 0, 'steps': 4, 'invalid_actions': 0, 'tokens': 20, 'latency_s': 1},
-        ])
-        with TemporaryDirectory() as temporary:
-            path = Path(temporary)
-            (path / 'manifest.json').write_text(json.dumps({
-                'provider': 'gemini', 'config': results.CONFIG,
-                'task_ids': {'Human-written': ['one', 'two', 'three']},
-            }))
-            with patch.object(results, 'read_saved_episodes', return_value=episodes), \
-                    patch.object(helpers, 'display_light_table'):
-                _, summary = results.saved_evaluation(tasks, ['Act'], 'gemini', results.CONFIG, path=path)
-        row = summary.iloc[0]
-        self.assertEqual((row['n'], row['api_errors'], row['unattempted']), (1, 1, 1))
-        self.assertEqual((row['full_reward_success_rate'], row['exact_match_rate']), (1, 0))
+    def test_guided_navigation_flags_repeated_results_for_both_agents(self):
+        """Shared navigation feedback reaches both policies and preserves the agent's control."""
+        products = [{
+            'id': 'visible', 'title': 'Blue shirt', 'category': 'tops', 'product_category': 'clothing',
+            'description': 'Cotton shirt', 'attributes': [], 'price': 9, 'price_text': '$9',
+            'options': {'color': ['Blue']},
+        }]
+        goal = {
+            'id': 'task', 'instruction': 'Buy a blue cotton shirt under $20',
+            'target_id': 'private-reference', 'target_attributes': ['cotton'],
+            'required_options': {'color': 'Blue'}, 'price_limit': 20,
+        }
+        config = {**results.CONFIG, 'navigation_policy': helpers.GUIDED_NAVIGATION_POLICY}
+        actions = ['search[shirt]', 'search[blue shirt]', 'click[visible]', 'click[Blue]', 'click[Buy Now]']
+        for method in ('Act', 'ReAct'):
+            with self.subTest(method=method):
+                prompts = []
 
-    def test_request_spacing_and_rate_limit_cooldown(self):
-        """A 429 delays the next request even when the normal spacing is shorter."""
-        class RateLimit(Exception):
-            status_code = 429
-            response = SimpleNamespace(headers={})
+                def reply(_client, system, prompt, _config):
+                    turn = len(prompts)
+                    prompts.append(prompt)
+                    self.assertNotIn(goal['target_id'], prompt)
+                    self.assertIn(f'Turns remaining, including this one: {12 - turn}', prompt)
+                    if turn == 2:
+                        self.assertIn('This search returned listings you have already seen', prompt)
+                    if turn >= 3:
+                        self.assertIn('Listing IDs inspected: visible', prompt)
+                    thought = 'Thought: Look at the options before buying.\n' if method == 'ReAct' and turn == 2 else ''
+                    if method == 'ReAct':
+                        self.assertIn('write one short Thought:', system)
+                    return f'{thought}Action: {actions[turn]}', None, 0.0
 
-        for headers, expected in (({}, 60), ({'retry-after': '90'}, 90)):
-            with self.subTest(headers=headers):
-                now = 10.0
-                starts = []
+                with patch.object(helpers, 'ask_model', side_effect=reply):
+                    result = helpers.model_episode(goal, method, None, config, products)
+                self.assertEqual(result['reward'], 1.0)
+                self.assertEqual(result['steps'], 5)
+                self.assertEqual(result['trace'][1]['repeated_search'], True)
+                self.assertEqual(result['trace'][2]['opened_listing'], 'visible')
 
-                def sleep(seconds):
-                    nonlocal now
-                    now += seconds
+    def test_distinct_searches_also_prompt_listing_inspection(self):
+        """Varying the search results still triggers feedback when no listing is opened."""
+        memory = helpers.ShoppingMemory()
+        env = SimpleNamespace(page='results', results=['one'])
+        observation, repeated, _ = memory.observe('search[shirt]', 'home', env, 'Results', True)
+        self.assertFalse(repeated)
+        self.assertNotIn('without opening', observation)
+        env.results = ['one', 'two']
+        observation, repeated, _ = memory.observe('search[blue shirt]', 'results', env, 'Results', True)
+        self.assertFalse(repeated)
+        self.assertIn('searched 2 times without opening a listing', observation)
+        env.page, env.current = 'item', 'two'
+        memory.observe('click[two]', 'results', env, 'Item [two]', True)
+        self.assertEqual(memory.searches_since_opening, 0)
 
-                def create(**kwargs):
-                    starts.append(now)
-                    if len(starts) == 2:
-                        error = RateLimit()
-                        error.response = SimpleNamespace(headers=headers)
-                        raise error
-                    return 'ok'
+    def test_navigation_counts_from_original_traces(self):
+        """An old trace can be analyzed without rerunning the model."""
+        trace = [
+            {'action': 'search[shirt]', 'valid': True, 'observation': 'Search results\n[B001] Shirt'},
+            {'action': 'search[t-shirt]', 'valid': True, 'observation': 'Search results\n[B001] Shirt'},
+            {'action': 'click[b001]', 'valid': True, 'observation': 'Item [B001] Shirt'},
+            {'action': 'click[blue]', 'valid': True, 'observation': 'Selected color: blue\nItem [B001] Shirt'},
+            {'action': 'search[jeans]', 'valid': False, 'observation': 'Search unavailable on item page.'},
+        ]
+        self.assertEqual(results._navigation_counts(trace), (2, 1, 1))
 
-                provider = MagicMock()
-                provider.chat.completions.create.side_effect = create
-                with patch('openai.APIStatusError', RateLimit), \
-                        patch.object(results.time, 'monotonic', side_effect=lambda: now), \
-                        patch.object(results.time, 'sleep', side_effect=sleep):
-                    send = results.paced_client(provider, 6).chat.completions.create
-                    self.assertEqual(send(), 'ok')
-                    with self.assertRaises(RateLimit):
-                        send()
-                    self.assertEqual(send(), 'ok')
-                self.assertEqual(starts, [10, 16, 16 + expected])
+    def test_local_client_reconnects_once_after_exit(self):
+        """A dead local server can restart before the retry of the same model call."""
+        import openai
 
-    def test_saved_mode_does_not_build_a_hosted_client(self):
-        """Opening the notebook's saved results never needs a provider key."""
-        with patch.object(helpers, 'build_client') as build, \
-                patch.object(results, 'saved_evaluation', return_value=('saved', 'summary')):
-            self.assertEqual(results.show_evaluation({}, [], [], 'gemini', results.CONFIG, live=False),
-                             ('saved', 'summary'))
-        build.assert_not_called()
+        config = results.local_model_config('https://huggingface.co/example/model/resolve/main/model.gguf')
+        model = results.LocalWebShopModel(config)
+        old_client, new_client = MagicMock(), MagicMock()
+        old_client.chat.completions.create.side_effect = openai.APIConnectionError(request=MagicMock())
+        new_client.chat.completions.create.return_value = 'next reply'
+        starts = []
 
-    def test_smaller_modes_are_nested(self):
-        """All presets use task IDs from the same canonical experiment."""
-        universe = {'Synthetic held-out': [{'id': f's-{n}'} for n in range(200)],
-                    'Human-written': [{'id': f'h-{n}'} for n in range(13)]}
-        previous = {name: set() for name in universe}
-        for mode, count in [('debug', 5), ('sample', 25), ('extended', 50), ('full', 213)]:
-            selected = results.select_experiment_tasks(universe, mode)
-            self.assertEqual(sum(map(len, selected.values())), count)
-            for name, tasks in selected.items():
-                current = {task['id'] for task in tasks}
-                self.assertTrue(previous[name] <= current)
-                previous[name] = current
+        def start():
+            starts.append(len(starts))
+            model.process = MagicMock()
+            model.process.poll.return_value = -9 if len(starts) == 1 else None
+            model.base_url = f'http://127.0.0.1:{8000 + len(starts)}'
 
-    def test_expanding_a_mode_reuses_the_checkpoint(self):
+        with redirect_stdout(StringIO()), patch.object(model, 'start', side_effect=start), \
+                patch.object(model, 'close'), patch.object(openai, 'OpenAI', side_effect=[old_client, new_client]):
+            client = model.client()
+            with self.assertRaises(openai.APIConnectionError):
+                client.chat.completions.create()
+            self.assertEqual(client.chat.completions.create(), 'next reply')
+            client.close()
+        self.assertEqual(len(starts), 2)
+        old_client.close.assert_called_once()
+        new_client.close.assert_called_once()
+
+    def test_expanding_the_selection_reuses_the_checkpoint(self):
         """A larger selection retains skipped and completed episode IDs."""
         whole = {'test': [{'id': 'first'}, {'id': 'second'}]}
         manifest = {'methods': list(results.METHODS), 'task_ids': {'test': ['first', 'second']}}
@@ -273,10 +299,9 @@ class WebShopTests(unittest.TestCase):
 
         with TemporaryDirectory() as temporary:
             path = Path(temporary)
-            options = dict(checkpoint=path / 'resume.sqlite', output=path, workers=1,
-                           minimum_interval=0, methods=['Act'])
+            options = dict(checkpoint=path / 'resume.sqlite', output=path, config=results.CONFIG,
+                           client_factory=MagicMock(), methods=['Act'])
             with patch.object(results, 'run_manifest', return_value=manifest), \
-                    patch.object(helpers, 'build_client', return_value=MagicMock()), \
                     patch.object(results, '_run_episode', side_effect=episode) as run:
                 results.run_checkpointed(whole, [], selected_task_sets={'test': whole['test'][1:]}, **options)
                 results.run_checkpointed(whole, [], selected_task_sets=whole, **options)
@@ -284,36 +309,56 @@ class WebShopTests(unittest.TestCase):
             self.assertEqual(results.read_saved_episodes(path)['id'].tolist(), ['first', 'second'])
 
     def test_saved_results_are_filtered_to_the_selected_tasks(self):
-        """Rows saved by a full run never inflate a smaller sample's coverage."""
+        """A smaller selection reads only the requested rows from a checkpoint."""
         selected = {'Synthetic held-out': [{'id': 'chosen'}]}
-        episodes = pd.DataFrame([
-            {'task_set': 'Synthetic held-out', 'method': 'Act', 'status': 'api_error', 'id': name}
-            for name in ('chosen', 'outside')
-        ])
+        manifest = {
+            'provider': 'local', 'config': results.CONFIG,
+            'task_ids': {'Synthetic held-out': ['chosen', 'outside']},
+        }
         with TemporaryDirectory() as temporary:
-            path = Path(temporary)
-            (path / 'manifest.json').write_text(json.dumps({
-                'provider': 'gemini', 'config': results.CONFIG,
-                'task_ids': {'Synthetic held-out': ['chosen', 'outside']},
-            }))
-            with patch.object(results, 'read_saved_episodes', return_value=episodes), \
-                    patch.object(helpers, 'display_light_table'):
-                subset, summary = results.saved_evaluation(selected, ['Act'], 'gemini', results.CONFIG, path=path)
+            checkpoint = Path(temporary) / 'checkpoint.sqlite3'
+            with sqlite3.connect(checkpoint) as connection:
+                connection.execute('CREATE TABLE run (manifest TEXT NOT NULL)')
+                connection.execute('INSERT INTO run VALUES (?)', (json.dumps(manifest),))
+                connection.execute('CREATE TABLE episodes (ordering INTEGER PRIMARY KEY, row TEXT NOT NULL)')
+                for index, name in enumerate(('chosen', 'outside')):
+                    row = {'task_set': 'Synthetic held-out', 'method': 'Act', 'status': 'api_error',
+                           'id': name, 'reward': None}
+                    connection.execute('INSERT INTO episodes VALUES (?, ?)', (index, json.dumps(row)))
+            subset = results.saved_evaluation(selected, ['Act'], results.CONFIG, checkpoint=checkpoint)
         self.assertEqual(subset['id'].tolist(), ['chosen'])
-        self.assertEqual((summary.loc[0, 'planned'], summary.loc[0, 'episodes']), (1, 1))
+        self.assertEqual(results._completion_metrics(subset, 1)['Unscored'], 1)
 
-    def test_quota_failure_keeps_the_selected_provider(self):
-        """A quota error preserves saved results and blocks further calls in the notebook session."""
-        session = results.LiveProvider('gemini', results.CONFIG)
-        quota = results.ProviderQuotaExhausted('daily quota')
-        with patch.object(results, 'run_checkpointed', side_effect=quota) as run, \
-                patch.object(results, 'saved_evaluation', return_value=('saved', 'summary')) as read:
-            for method in ('Act', 'ReAct'):
-                self.assertEqual(session.evaluate({}, [], [method], checkpoint_tasks={}),
-                                 ('saved', 'summary'))
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.kwargs['provider'], 'gemini')
-        self.assertEqual([call.args[2] for call in read.call_args_list], ['gemini', 'gemini'])
+    def test_reward_averages_include_completed_tasks_only_in_the_overall_mean(self):
+        """Both light tables include the overall mean and keep unscored requests separate."""
+        episodes = pd.DataFrame([
+            {'task_set': 'Synthetic held-out', 'status': 'finished', 'reward': 1.0},
+            {'task_set': 'Synthetic held-out', 'status': 'finished', 'reward': 0.5},
+            {'task_set': 'Synthetic held-out', 'status': 'step_limit', 'reward': 0.0},
+            {'task_set': 'Human-written', 'status': 'api_error', 'reward': None},
+        ])
+        tasks = {'Synthetic held-out': ['a', 'b', 'c', 'd'], 'Human-written': ['e']}
+        incomplete = 'Average reward on incomplete tasks'
+        overall = 'Average reward on all scored tasks'
+        with patch.object(helpers, 'display_light_table') as display:
+            results._display_agent_completion_results(episodes, tasks)
+            individual = display.call_args.args[0].set_index('Request type')
+            comparison = results.display_completion_results({'ReAct': episodes}, tasks)
+        self.assertEqual(individual.loc['Overall', [incomplete, overall, 'Unscored']].tolist(),
+                         ['0.250', '0.500', 2])
+        self.assertEqual(individual.loc['Human-written', overall], '—')
+        self.assertEqual(comparison.set_index('Metric').loc[overall, 'ReAct'], '0.500')
+        self.assertEqual(results._completion_metrics(episodes.iloc[:1], 1)[overall], '1.000')
+        self.assertEqual(results._completion_metrics(episodes.iloc[:1], 1)[incomplete], '—')
+
+    def test_previous_local_manifest_is_compatible(self):
+        """A cleanup-only revision can resume the same requests and settings."""
+        current = results.run_manifest({}, 'local', results.CONFIG)
+        saved = json.loads(json.dumps(current))
+        saved['sha256']['helpers.py'] = 'abb80611d4776ae1e67c4a1bea8f9a77a60e23beee8b34add4ec867b7ea5e3ad'
+        self.assertTrue(results._same_checkpoint_manifest(saved, current))
+        saved['config']['max_steps'] += 1
+        self.assertFalse(results._same_checkpoint_manifest(saved, current))
 
 
 if __name__ == '__main__':

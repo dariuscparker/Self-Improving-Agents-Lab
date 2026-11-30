@@ -1,29 +1,26 @@
 """Run, checkpoint, and load the WebShop experiment results."""
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, nullcontext, redirect_stdout
-import argparse
 import atexit
-from email.utils import parsedate_to_datetime
 import gzip
 import hashlib
 from html import escape
 from io import StringIO
 import json
-import math
 import os
 from pathlib import Path
 import platform
 from random import Random
 import re
+from shutil import which
 import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory, gettempdir
 from textwrap import shorten
-from threading import Lock
 import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -31,57 +28,30 @@ from urllib.parse import urlsplit
 import pandas as pd
 import requests
 
-import helpers as webshop
+from . import helpers as webshop
+from .webshop_display import LocalEvaluationDisplay, episode_actions
 
-MODULE_DIR = Path(__file__).resolve().parent
-RESULTS_DIR = MODULE_DIR / 'results' / 'gemini'
-CHECKPOINT = MODULE_DIR / 'react_webshop_results' / 'gemini.sqlite3'
+SOURCE_DIR = Path(__file__).resolve().parent
+MODULE_DIR = SOURCE_DIR.parent
+LOCAL_RESULTS_DIR = MODULE_DIR / 'results' / 'local'
+LEGACY_LOCAL_RESULTS_DIR = MODULE_DIR / 'react_webshop_results' / 'local'
 METHODS = ('Act', 'Reason-only', 'ReAct')
-DEMO_SET = 'Development example'
-PROVIDER = 'gemini'
-PROVIDER_MODELS = {
-    'gemini': 'gemini-3.5-flash-lite',
-    'groq': 'openai/gpt-oss-120b',
-    'openai': 'gpt-5.4-mini',
-}
-REQUEST_INTERVAL = 6.1
-RATE_LIMIT_COOLDOWN = 60
+LOCAL_PROGRESS_INTERVAL = 60
 DEVELOPMENT_COUNT = 20
-EXPERIMENT_SIZES = {'debug': (3, 2), 'sample': (20, 5), 'extended': (40, 10), 'full': (200, 13)}
-DEFAULT_EXPERIMENT_MODE = 'sample'
+SAMPLE_SYNTHETIC = 20
+SAMPLE_HUMAN = 5
+MAX_HUMAN = 13
+MAX_REQUESTS = SAMPLE_SYNTHETIC + SAMPLE_HUMAN
 CONFIG = {
-    'model': PROVIDER_MODELS[PROVIDER], 'max_steps': 12, 'results_limit': 5,
+    'max_steps': 12, 'results_limit': 5,
     'temperature': 0, 'max_output_tokens': 350, 'observation_chars': 1800,
 }
 
 
-class ProviderQuotaExhausted(RuntimeError):
-    """The configured Gemini provider could not continue after rate-limit handling."""
-
-
-def model_config(provider, model=None):
-    """Return the experiment settings with a model and output budget for the provider."""
-    config = {**CONFIG, 'model': model or PROVIDER_MODELS[provider]}
-    if config['model'].startswith('openai/gpt-oss-') and provider == 'groq':
-        config['max_output_tokens'] = 1024
-    return config
-
-
-def select_experiment_tasks(full_sets, mode, *, seed=webshop.WEBSHOP_SEED):
-    """Select nested held-out subsets while preserving the full checkpoint's ordering."""
-    synthetic_count, human_count = EXPERIMENT_SIZES[mode]
-    synthetic = full_sets['Synthetic held-out']
-    human = full_sets['Human-written']
-    selected_ids = {task['id'] for task in Random(seed).sample(human, human_count)}
-    return {
-        'Synthetic held-out': synthetic[:synthetic_count],
-        'Human-written': [task for task in human if task['id'] in selected_ids],
-    }
-
-
 def _load_request_pool(synthetic_count):
     """Load the shared catalog, one practice request, and the held-out request pool."""
-    products, attributes, instructions, matched = webshop.load_webshop_experiment_data()
+    products, attributes, instructions = webshop.load_webshop_raw(webshop.download_webshop_data())
+    matched = webshop.match_catalog_requests(webshop.flatten_human_requests(instructions), pd.DataFrame(products))
     catalog, synthetic_tasks = webshop.prepare_webshop_pool(products, attributes)
     development, candidates = webshop.prepare_experiment_task_sets(
         synthetic_tasks, catalog, instructions, attributes, DEVELOPMENT_COUNT, synthetic_count,
@@ -92,12 +62,17 @@ def _load_request_pool(synthetic_count):
 
 def _homework_task_sets(candidates, *, expanded):
     """Keep the original homework requests first when a custom split needs more."""
-    homework = select_experiment_tasks(candidates, 'sample')
+    human = candidates['Human-written']
+    sampled_ids = {task['id'] for task in Random(webshop.WEBSHOP_SEED).sample(human, SAMPLE_HUMAN)}
+    homework = {
+        'Synthetic held-out': candidates['Synthetic held-out'][:SAMPLE_SYNTHETIC],
+        'Human-written': [task for task in human if task['id'] in sampled_ids],
+    }
     if not expanded:
         return homework
     selected_ids = {task['id'] for task in homework['Human-written']}
     return {
-        'Synthetic held-out': candidates['Synthetic held-out'][:sum(EXPERIMENT_SIZES['sample'])],
+        'Synthetic held-out': candidates['Synthetic held-out'][:MAX_REQUESTS],
         'Human-written': homework['Human-written'] + [
             task for task in candidates['Human-written'] if task['id'] not in selected_ids
         ],
@@ -133,18 +108,36 @@ def run_manifest(task_sets, provider, config):
         'methods': list(METHODS),
         'task_ids': {name: [goal['id'] for goal in tasks] for name, tasks in task_sets.items()},
         'sha256': {
-            name: hashlib.sha256((MODULE_DIR / name).read_bytes()).hexdigest()
-            for name in ['helpers.py', 'webshopenv.py']
-            + [f'data/{name}' for name in webshop.WEBSHOP_FILES]
+            path.name if path.parent == SOURCE_DIR else f'data/{path.name}':
+                hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (
+                SOURCE_DIR / 'helpers.py', SOURCE_DIR / 'webshopenv.py',
+                *(MODULE_DIR / 'data' / name for name in webshop.WEBSHOP_FILES),
+            )
         },
     }
 
 
+def _same_checkpoint_manifest(saved, current):
+    """Allow compatible local checkpoints and verify every other field."""
+    if saved == current:
+        return True
+    hashes = current.get('sha256', {})
+    if hashes.get('helpers.py') != 'a218a72305f9b67803cc414c6435643ae0ffd9ee08a2d2d5fedfc1d7c1cad45e':
+        return False
+    # These revisions differ only in packaging and unused options for hosted runs.
+    prior_hashes = (
+        '8eefb17bf34aa078ea26d00b1694b3c8d0151e8ddd08f2e5c9313da1693c6304',
+        'abb80611d4776ae1e67c4a1bea8f9a77a60e23beee8b34add4ec867b7ea5e3ad',
+    )
+    return any(saved == {**current, 'sha256': {**hashes, 'helpers.py': digest}} for digest in prior_hashes)
+
+
 def _run_episode(goal, method, client, config, catalog):
-    """Keep provider failures separate from bugs and shopping-policy failures."""
+    """Keep model failures separate from bugs and shopping-policy failures."""
     try:
         return webshop.model_episode(goal, method, client, config, catalog), False
-    except webshop.HostedModelError as error:
+    except webshop.ModelRequestError as error:
         return {
             'id': goal['id'], 'instruction': goal['instruction'], 'method': method,
             'status': 'api_error', 'error': str(error), 'reward': None,
@@ -178,150 +171,33 @@ def _export(connection, directory, manifest):
         'api_errors': sum(episode['status'] == 'api_error' for episode in episodes),
         'planned': len(manifest['methods']) * sum(map(len, manifest['task_ids'].values())),
     }
-    if {'Synthetic held-out', 'Human-written'} <= manifest['task_ids'].keys():
-        full_sets = {name: [{'id': identifier} for identifier in ids]
-                     for name, ids in manifest['task_ids'].items()}
-        public_manifest['held_out_coverage'] = {}
-        available = (len(full_sets['Synthetic held-out']), len(full_sets['Human-written']))
-        for mode, (synthetic_count, human_count) in EXPERIMENT_SIZES.items():
-            if synthetic_count > available[0] or human_count > available[1]:
-                continue
-            # Local runs checkpoint the selected requests, rather than a superset of modes.
-            if manifest['provider'] == 'local' and (synthetic_count, human_count) != available:
-                continue
-            selected = select_experiment_tasks(full_sets, mode, seed=manifest['seed'])
-            keys = {(name, task['id']) for name, tasks in selected.items() for task in tasks}
-            rows = [row for row in episodes if (row['task_set'], row['id']) in keys]
-            public_manifest['held_out_coverage'][mode] = {
-                'planned': len(manifest['methods']) * len(keys),
-                'recorded': len(rows),
-                'scored': sum(row['status'] != 'api_error' for row in rows),
-            }
     metadata = directory / 'manifest.json'
     staging = metadata.with_suffix('.tmp')
     staging.write_text(json.dumps(public_manifest, indent=2) + '\n', encoding='utf-8')
     staging.replace(metadata)
+    _export_agent_transcripts(episodes, directory / 'traces')
 
 
-def paced_client(client, minimum_interval=REQUEST_INTERVAL, *, provider=None):
-    """Space request starts and pause every worker when the provider rate-limits a request."""
-    from openai import APIStatusError
-
-    lock = Lock()
-    next_request = 0.0
-
-    def create(**kwargs):
-        """Reserve the next request start, then call the provider outside the lock."""
-        nonlocal next_request
-        while True:
-            with lock:
-                now = time.monotonic()
-                delay = next_request - now
-                if delay <= 0:
-                    next_request = now + minimum_interval
-                    break
-            time.sleep(delay)
-        try:
-            if provider in ('groq', 'openai') and 'max_tokens' in kwargs:
-                kwargs['max_completion_tokens'] = kwargs.pop('max_tokens')
-            if provider == 'groq' and kwargs.get('model', '').startswith('openai/gpt-oss-'):
-                kwargs['reasoning_effort'] = 'low'
-            response = client.chat.completions.create(**kwargs)
-        except APIStatusError as error:
-            if error.status_code == 429:
-                retry_after = error.response.headers.get('retry-after')
-                cooldown = _rate_limit_delay(retry_after)
-                with lock:
-                    next_request = max(next_request, time.monotonic() + cooldown)
-                print(f'Provider rate limit (HTTP 429). Pausing new requests for {cooldown:.0f} seconds.', flush=True)
-            raise
-        return response
-
-    return SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
-        close=client.close,
-    )
+def _export_agent_transcripts(episodes, folder):
+    """Write one readable action log per agent alongside the structured episode export."""
+    for method in METHODS:
+        rows = [row for row in episodes if row['method'] == method]
+        if rows:
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f'{method.lower()}.txt'
+            staging = path.with_suffix('.tmp')
+            contents = '\n\n'.join(episode_actions(row, details=True) for row in rows)
+            staging.write_text(contents + '\n', encoding='utf-8')
+            staging.replace(path)
 
 
-def _hosted_client(provider, minimum_interval=REQUEST_INTERVAL):
-    """Load hosted inference dependencies only when an API request is needed."""
-    from webshop_setup import install_missing_packages
-
-    install_missing_packages('openai')
-    return paced_client(webshop.build_client(provider), minimum_interval, provider=provider)
-
-
-def _rate_limit_delay(retry_after):
-    """Use the provider's delay in seconds or as an HTTP date, with a fallback when absent."""
-    if retry_after:
-        try:
-            delay = float(retry_after)
-        except ValueError:
-            try:
-                delay = parsedate_to_datetime(retry_after).timestamp() - time.time()
-            except (ValueError, OverflowError):
-                return RATE_LIMIT_COOLDOWN
-        if math.isfinite(delay):
-            return max(1, delay)
-    return RATE_LIMIT_COOLDOWN
-
-
-def _notebook_progress():
-    """Return a live progress display in a notebook and use console logs elsewhere."""
-    try:
-        from IPython import get_ipython
-        from IPython.display import HTML, display
-    except ImportError:
-        return None
-
-    if getattr(get_ipython(), 'kernel', None) is None:
-        return None
-
-    handle = None
-
-    def update(label, scored, total, status):
-        """Update a single light-theme bar for the current agent."""
-        nonlocal handle
-        result = HTML(
-            '<div style="background:#f5f8fc;color:#182536;border:1px solid #c7d3e1;'
-            'border-radius:8px;padding:10px 12px;max-width:560px">'
-            f'<strong>{escape(label)} · {scored}/{total} scored</strong><br>'
-            f'<progress style="width:100%;accent-color:#197477" value="{scored}" max="{max(total, 1)}" '
-            f'aria-label="{escape(label)} evaluation progress"></progress>'
-            f'<div>{escape(status)}</div></div>'
-        )
-        if handle is None:
-            handle = display(result, display_id=True)
-        else:
-            handle.update(result)
-
-    return update
-
-
-def _evaluate_batch(batch, pool, client, config, catalog, report):
-    """Run one batch and yield completed episodes as they become available."""
-    pending = {}
-    for index, (split, method, goal) in batch:
-        report(method, f"Starting {goal['id']} ({split})")
-        args = (goal, method, client, config, catalog)
-        if pool is None:
-            episode, stop_run = _run_episode(*args)
-            yield index, split, episode, stop_run
-        else:
-            pending[pool.submit(_run_episode, *args)] = (index, split)
-    for future in as_completed(pending):
-        index, split = pending[future]
-        episode, stop_run = future.result()
-        yield index, split, episode, stop_run
-
-
-def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
-                     minimum_interval=REQUEST_INTERVAL, provider=PROVIDER, config=CONFIG,
-                     selected_task_sets=None, methods=METHODS, client_factory=None):
-    """Run each missing episode, checkpoint immediately, and stop on hard provider failures."""
-    manifest = run_manifest(task_sets, provider, config)
+def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_factory,
+                     selected_task_sets=None, methods=METHODS):
+    """Run each missing episode, checkpoint immediately, and stop on hard model failures."""
+    manifest = run_manifest(task_sets, 'local', config)
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(checkpoint)) as connection:
+    local_display = LocalEvaluationDisplay(LOCAL_PROGRESS_INTERVAL) if len(methods) == 1 else None
+    with closing(sqlite3.connect(checkpoint)) as connection, (local_display or nullcontext()):
         connection.execute('CREATE TABLE IF NOT EXISTS run (manifest TEXT NOT NULL)')
         connection.execute(
             'CREATE TABLE IF NOT EXISTS episodes (ordering INTEGER PRIMARY KEY, row TEXT NOT NULL)'
@@ -330,7 +206,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
         if record is None:
             connection.execute('INSERT INTO run VALUES (?)', (json.dumps(manifest),))
             connection.commit()
-        elif json.loads(record[0]) != manifest:
+        elif not _same_checkpoint_manifest(json.loads(record[0]), manifest):
             raise ValueError('The checkpoint belongs to different data, settings, or code.')
 
         existing = {ordering: json.loads(row) for ordering, row in connection.execute(
@@ -354,21 +230,24 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
             if index in existing and existing[index]['status'] != 'api_error'
         )
 
-        notebook_progress = _notebook_progress() if len(methods) == 1 else None
-
-        def report(method, message):
+        def report(method, message, *, show=False):
             """Publish progress from the same counters used by the checkpoint."""
             label = 'Act-only' if method == 'Act' else method
             count, total = scored[method], totals[method]
-            print(f'{label} | {count}/{total} scored | {message}', flush=True)
-            if notebook_progress is not None:
-                notebook_progress(label, count, total, message)
+            if local_display is not None:
+                local_display.status(label, count, total, message, show=show)
+            else:
+                print(f'{label} | {count}/{total} scored | {message}', flush=True)
 
-        if provider == 'local':
-            print(f'Local checkpoint at {checkpoint}', flush=True)
+        print(f'Local checkpoint at {checkpoint}', flush=True)
         for method in methods:
             remaining_count = totals[method] - scored[method]
-            report(method, f'{remaining_count} remaining ({provider})')
+            report(method, f'{remaining_count} remaining', show=True)
+        if local_display is not None:
+            saved_rows = [existing[index] for index, _ in selected if index in existing]
+            if saved_rows:
+                latest = max(reversed(saved_rows), key=lambda row: row.get('recorded_at_ns', 0))
+                local_display.latest(latest)
 
         remaining = [(index, job) for index, job in selected
                      if index not in existing or existing[index]['status'] == 'api_error']
@@ -376,54 +255,43 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, workers,
             _export(connection, output, manifest)
             return
 
-        if notebook_progress is not None and provider == 'local':
-            report(methods[0], 'Preparing the local model')
-        if client_factory is None:
-            client = _hosted_client(provider, minimum_interval)
-        else:
-            client = client_factory()
+        if local_display is not None:
+            report(methods[0], 'Preparing the local model', show=True)
         try:
-            # A one-worker notebook run stays on the kernel thread so Interrupt can stop an active call.
-            executor = ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()
-            with executor as pool:
-                rate_limited_batches = 0
-                for offset in range(0, len(remaining), workers):
-                    batch = remaining[offset:offset + workers]
-                    hard_failure = False
-                    quota_exhausted = False
-                    rate_limited = 0
-                    for index, split, episode, stop_run in _evaluate_batch(batch, pool, client, config, catalog, report):
-                        episode['task_set'] = split
-                        connection.execute(
-                            'INSERT OR REPLACE INTO episodes VALUES (?, ?)',
-                            (index, json.dumps(episode, ensure_ascii=False)),
-                        )
-                        connection.commit()
-                        existing[index] = episode
-                        hard_failure |= stop_run
-                        note = episode.get('error', episode['status'])
-                        if episode['status'] != 'api_error':
-                            scored[episode['method']] += 1
-                        rate_limited += note.startswith('HTTP 429')
-                        quota_exhausted |= stop_run and note.startswith('HTTP 429')
-                        report(episode['method'], f"{episode['id']} ({split}) | {note}")
-                    rate_limited_batches = rate_limited_batches + 1 if rate_limited == len(batch) else 0
-                    if offset == 0 or offset % (workers * 10) == 0:
+            # Run inference on the kernel thread so Interrupt can stop an active request.
+            with closing(client_factory()) as client:
+                for offset, (index, (split, method, goal)) in enumerate(remaining):
+                    report(method, f"Starting {goal['id']} ({split})")
+                    episode, stop_run = _run_episode(goal, method, client, config, catalog)
+                    episode.update(task_set=split, recorded_at_ns=time.time_ns())
+                    connection.execute(
+                        'INSERT OR REPLACE INTO episodes VALUES (?, ?)',
+                        (index, json.dumps(episode, ensure_ascii=False)),
+                    )
+                    connection.commit()
+                    if episode['status'] != 'api_error':
+                        scored[method] += 1
+                    note = episode.get('error', episode['status'])
+                    report(method, f"{episode['id']} ({split}) | {note}")
+                    if local_display is not None:
+                        local_display.latest(episode)
+                    if offset % 10 == 0:
                         _export(connection, output, manifest)
-                    if quota_exhausted or rate_limited_batches >= 2:
-                        raise ProviderQuotaExhausted(f'{provider} quota prevented more episodes.')
-                    if hard_failure:
-                        raise webshop.HostedModelError('Stopped on a provider error. Resume when access is restored.')
+                    if stop_run:
+                        raise webshop.ModelRequestError('The local model could not continue. Rerun to resume.')
+            if local_display is not None:
+                report(methods[0], 'Evaluation finished', show=True)
         except KeyboardInterrupt:
+            if local_display is not None:
+                report(methods[0], 'Interrupted · completed episodes saved', show=True)
             print(f'Evaluation interrupted. Rerun to resume from {checkpoint}.', flush=True)
             raise
         finally:
-            client.close()
             _export(connection, output, manifest)
 
 
-def read_saved_episodes(path=RESULTS_DIR):
-    """Read saved demo and evaluation episodes without contacting the model provider."""
+def read_saved_episodes(path):
+    """Read the structured export from a completed or interrupted run."""
     trace_file = path / 'episodes.jsonl.gz'
     if not trace_file.is_file():
         return pd.DataFrame()
@@ -431,155 +299,28 @@ def read_saved_episodes(path=RESULTS_DIR):
         return pd.DataFrame(json.loads(line) for line in stream)
 
 
-def export_checkpoint(checkpoint=CHECKPOINT, output=RESULTS_DIR):
-    """Refresh the saved artifacts from a checkpoint without making model calls."""
+def saved_evaluation(task_sets, methods, config, *, checkpoint):
+    """Read selected local scores from SQLite without starting the model."""
+    if not checkpoint.is_file():
+        return pd.DataFrame()
     with closing(sqlite3.connect(checkpoint.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
-        (manifest,) = connection.execute('SELECT manifest FROM run').fetchone()
-        _export(connection, output, json.loads(manifest))
-
-
-def provider_paths(provider, config=None):
-    """Keep each provider's checkpoints and result artifacts in separate paths."""
-    run_name = provider
-    if config is not None and config != model_config(provider):
-        settings = json.dumps(config, sort_keys=True).encode()
-        run_name += '-' + hashlib.sha256(settings).hexdigest()[:12]
-    return CHECKPOINT.with_name(f'{run_name}.sqlite3'), RESULTS_DIR.with_name(run_name)
-
-
-def saved_evaluation(
-    task_sets, methods, provider, config, *, path=RESULTS_DIR, checkpoint=None, show_traces=False, show_summary=True,
-):
-    """Display saved outcomes from a checkpoint or its exported files."""
-    if checkpoint is not None and checkpoint.is_file():
-        with closing(sqlite3.connect(checkpoint.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
-            record = connection.execute('SELECT manifest FROM run').fetchone()
-            manifest = json.loads(record[0]) if record else None
-            episodes = pd.DataFrame(_checkpoint_episodes(connection))
-    else:
-        metadata = path / 'manifest.json'
-        manifest = json.loads(metadata.read_text(encoding='utf-8')) if metadata.is_file() else None
-        episodes = read_saved_episodes(path)
-
+        record = connection.execute('SELECT manifest FROM run').fetchone()
+        manifest = json.loads(record[0]) if record else None
+        episodes = pd.DataFrame(_checkpoint_episodes(connection))
     if manifest is None or episodes.empty:
-        print('No saved outcomes are available for this run.')
-        return episodes, None
+        return episodes
+
     ids = {name: {task['id'] for task in tasks} for name, tasks in task_sets.items()}
-    if (manifest['provider'] != provider or manifest['config'] != config
+    if (manifest['provider'] != 'local' or manifest['config'] != config
             or any(not values <= set(manifest['task_ids'].get(name, ())) for name, values in ids.items())):
         print('The saved outcomes use a different model configuration or request set.')
-        return pd.DataFrame(), None
+        return pd.DataFrame()
 
     in_scope = pd.Series(False, index=episodes.index)
     for name, task_ids in ids.items():
         in_scope |= episodes['task_set'].eq(name) & episodes['id'].isin(task_ids)
-    episodes = episodes.loc[in_scope & episodes['method'].isin(methods)].copy()
-    coverage = pd.DataFrame(
-        {'task_set': split, 'method': method, 'planned': len(tasks)}
-        for split, tasks in task_sets.items() for method in methods
-    )
-    attempts = episodes.assign(api_error=episodes['status'].eq('api_error'))
-    attempted = attempts.groupby(['task_set', 'method'], as_index=False).agg(
-        episodes=('id', 'size'), api_errors=('api_error', 'sum'),
-    )
-    coverage = coverage.merge(attempted, on=['task_set', 'method'], how='left')
-    for column in ('episodes', 'api_errors'):
-        coverage[column] = coverage[column].fillna(0).astype(int)
-    coverage['unattempted'] = coverage['planned'] - coverage['episodes']
-    coverage['n'] = coverage['episodes'] - coverage['api_errors']
-    scored = attempts.loc[~attempts['api_error']]
-    metrics = ['exact_match_rate', 'full_reward_success_rate', 'avg_webshop_reward',
-               'avg_steps', 'avg_invalid_actions', 'avg_tokens', 'avg_latency_s']
-    if not scored.empty:
-        scores = pd.concat(
-            [webshop.summarize(group).assign(task_set=name)
-             for name, group in scored.groupby('task_set')], ignore_index=True,
-        )
-        coverage = coverage.merge(scores.drop(columns='n'), on=['task_set', 'method'], how='left')
-    coverage = coverage.reindex(columns=[*coverage.columns.difference(metrics, sort=False), *metrics])
-    if show_summary:
-        view = coverage.assign(method=coverage['method'].replace({
-            'Act': 'Act-only', 'Reason-only': 'Reason-only (one-shot selection)',
-        }))
-        webshop.display_light_table(view.round(3))
-    if show_traces:
-        for row in episodes.to_dict('records'):
-            print(webshop.format_trace(row, max_obs_chars=220), end='\n\n')
-    return episodes.assign(provider=provider, model=config['model']), coverage.assign(
-        provider=provider, model=config['model'],
-    )
+    return episodes.loc[in_scope & episodes['method'].isin(methods)].copy()
 
-
-class EvaluationSession:
-    """Run one model with shared checkpoint, quota, and result handling."""
-
-    def __init__(self, provider, config, *, paths=None, client_factory=None, saved_only=False):
-        self.provider = provider
-        self.config = config.copy()
-        self.paths = paths or provider_paths(provider, config)
-        self.client_factory = client_factory
-        self.saved_only = saved_only
-        self.quota_exhausted = False
-
-    def _evaluate(self, task_sets, catalog, methods):
-        """Run an entire cell with a single provider and model."""
-        if not self.config['model'].strip():
-            raise ValueError('Set MODEL_NAME in the experiment settings cell.')
-        if self.client_factory is None:
-            client = _hosted_client(self.provider)
-        else:
-            client = self.client_factory()
-        with closing(client):
-            return webshop.run_webshop_comparison(task_sets, catalog, methods, client, self.config)
-
-    def evaluate(self, task_sets, catalog, methods, *, show_traces=False, checkpoint_tasks=None, show_summary=True):
-        """Show live outcomes or resume the selected slice of a checkpointed run."""
-        print(f'Provider: {self.provider} | Model: {self.config["model"]}', flush=True)
-        checkpoint, output = self.paths
-        if self.saved_only:
-            return saved_evaluation(task_sets, methods, self.provider, self.config, path=output,
-                                    checkpoint=checkpoint, show_traces=show_traces, show_summary=show_summary)
-
-        if checkpoint_tasks is not None:
-            if not self.quota_exhausted:
-                try:
-                    run_checkpointed(checkpoint_tasks, catalog, checkpoint=checkpoint, output=output,
-                                     workers=1, provider=self.provider, config=self.config,
-                                     selected_task_sets=task_sets, methods=methods,
-                                     client_factory=self.client_factory)
-                except ProviderQuotaExhausted as error:
-                    self.quota_exhausted = True
-                    print(f'{error} The checkpoint is saved for a later resume.', flush=True)
-            return saved_evaluation(task_sets, methods, self.provider, self.config,
-                                    path=output, show_traces=show_traces, show_summary=show_summary)
-
-        episodes, summary = self._evaluate(task_sets, catalog, methods)
-        episodes = episodes.assign(provider=self.provider, model=self.config['model'])
-        summary = summary.assign(provider=self.provider, model=self.config['model'])
-        if show_summary:
-            webshop.display_light_table(summary.round(3))
-        if show_traces:
-            for row in episodes.to_dict('records'):
-                print(webshop.format_trace(row, max_obs_chars=220), end='\n\n')
-        return episodes, summary
-
-
-# Keep the original notebook interface available to existing callers.
-LiveProvider = EvaluationSession
-
-
-def show_evaluation(task_sets, catalog, methods, provider, config, *, live,
-                    show_traces=False, live_provider=None, checkpoint_tasks=None):
-    """Use saved results by default and make live calls only on request."""
-    if live:
-        session = live_provider or EvaluationSession(provider, config)
-        return session.evaluate(task_sets, catalog, methods, show_traces=show_traces,
-                                checkpoint_tasks=checkpoint_tasks)
-    _, path = provider_paths(provider, config)
-    return saved_evaluation(task_sets, methods, provider, config, path=path, show_traces=show_traces)
-
-
-# Local GPU inference
 
 LLAMA_CPP_VERSION = 'v1.1.0'
 # This binary release points to the same commit as v1.1.0.
@@ -590,7 +331,7 @@ LLAMA_CPP_CUDA_ASSETS = {
     'cudart-llama-b12774-bin-ubuntu-cuda-12.8-x64.tar.gz':
         'b8fd3ce0bf1a3f437bcd2b2df81e635828d58f3c9f0606faddbe813d56589590',
 }
-STARTUP_PROGRESS_INTERVAL = 30
+STARTUP_PROGRESS_INTERVAL = LOCAL_PROGRESS_INTERVAL
 LOCAL_SERVER_STARTUP_TIMEOUT = 15 * 60
 LOCAL_SERVER_NO_LOG_TIMEOUT = 8 * 60
 
@@ -612,17 +353,36 @@ def local_model_config(model_url, context_size=8192):
 
 
 def _cuda_architecture():
-    """Detect the compute capability of the GPU assigned to the runtime."""
-    message = 'Select a Colab GPU runtime before running the local Qwen evaluation. A T4 is the target.'
+    """Report the GPU visible to this kernel and return its CUDA architecture."""
+    is_wsl = 'microsoft' in platform.release().casefold()
+    runtime = 'WSL kernel' if is_wsl else 'Python kernel'
+    guidance = (
+        f'{runtime}: {sys.executable} (working directory: {Path.cwd()}). '
+        'In VS Code, use Select Kernel → Colab → New Colab Server, choose an NVIDIA GPU such as the L4, '
+        'and select that server’s Python kernel. Then rerun setup.'
+    )
+
+    executable = which('nvidia-smi')
+    # WSL exposes the Windows NVIDIA driver tools here even if PATH omits the directory.
+    wsl_smi = Path('/usr/lib/wsl/lib/nvidia-smi')
+    if executable is None and is_wsl and wsl_smi.is_file():
+        executable = str(wsl_smi)
+    if executable is None:
+        raise RuntimeError(f'`nvidia-smi` is unavailable in this notebook kernel. {guidance}')
+
     try:
         devices = subprocess.check_output(
-            ['nvidia-smi', '--query-gpu=name,compute_cap', '--format=csv,noheader'],
-            text=True, stderr=subprocess.DEVNULL,
-        ).splitlines()
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise RuntimeError(message) from error
+            [executable, '--query-gpu=name,compute_cap', '--format=csv,noheader'],
+            text=True, stderr=subprocess.STDOUT,
+        ).strip().splitlines()
+    except subprocess.CalledProcessError as error:
+        detail = (error.output or '').strip()
+        raise RuntimeError(f'`nvidia-smi` could not query a GPU. {detail} {guidance}') from error
+    except OSError as error:
+        raise RuntimeError(f'Could not run {executable}: {error}. {guidance}') from error
     if not devices:
-        raise RuntimeError(message)
+        raise RuntimeError(f'`nvidia-smi` found no GPUs in this notebook kernel. {guidance}')
+
     name, _, capability = devices[0].rpartition(',')
     architecture = capability.strip().replace('.', '')
     if not architecture.isdigit():
@@ -744,7 +504,7 @@ def _cuda_server(workspace, architecture):
                 subprocess.SubprocessError) as error:
             print(f'Prebuilt CUDA server unavailable. Falling back to a source build.\n{error}', flush=True)
 
-    from webshop_setup import install_missing_packages
+    from .webshop_setup import install_missing_packages
 
     install_missing_packages(cmake=True)
     if not source.is_dir():
@@ -818,14 +578,22 @@ class LocalWebShopModel:
     """Serve the pinned Qwen weights on the GPU assigned to the notebook."""
 
     def __init__(self, config, run_root=None):
-        """Keep the local results separate from every hosted checkpoint."""
+        """Resolve storage for this model and its evaluation settings."""
         self.config = config.copy()
         identity = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
-        root = Path(run_root or os.getenv('WEBSHOP_CHECKPOINT_DIR') or CHECKPOINT.parent / 'local')
-        self.run_dir = root.expanduser().resolve() / identity
+        root = run_root or os.getenv('WEBSHOP_CHECKPOINT_DIR')
+        if root:
+            self.run_dir = Path(root).expanduser().resolve() / identity
+        else:
+            self.run_dir = LOCAL_RESULTS_DIR / identity
+            # An existing run keeps its checkpoint path so it can resume in place.
+            legacy = LEGACY_LOCAL_RESULTS_DIR / identity
+            if not (self.run_dir / 'checkpoint.sqlite3').is_file() and (legacy / 'checkpoint.sqlite3').is_file():
+                self.run_dir = legacy
         self.workspace = Path(gettempdir()) / 'webshop-llama'
         self.process = None
         self.base_url = None
+        self.log_path = None
 
     @classmethod
     def for_evaluation(cls, task_sets, config):
@@ -842,7 +610,7 @@ class LocalWebShopModel:
             return
 
         # Install inference dependencies only when there are episodes left to run.
-        from webshop_setup import install_missing_packages
+        from .webshop_setup import install_missing_packages
 
         architecture = _cuda_architecture()
         install_missing_packages('huggingface_hub', 'openai')
@@ -860,6 +628,7 @@ class LocalWebShopModel:
             port = listener.getsockname()[1]
         self.base_url = f'http://127.0.0.1:{port}'
         log = self.workspace / f'llama-server-{port}.log'
+        self.log_path = log
         command = [str(executable), '--model', weights, '--alias', self.config['model'],
                    '--host', '127.0.0.1', '--port', str(port), '--n-gpu-layers', 'all',
                    '--ctx-size', str(self.config['context_size']), '--parallel', '1',
@@ -878,11 +647,36 @@ class LocalWebShopModel:
                 self.close()
 
     def client(self):
-        """Connect to loopback using the same chat interface as the experiment runner."""
+        """Provide a local chat client that can restart a server that exited mid-run."""
         self.start()
-        from openai import OpenAI
+        from openai import APIConnectionError, OpenAI
 
-        return OpenAI(base_url=f'{self.base_url}/v1', api_key='local', timeout=180, max_retries=0)
+        def connect():
+            return OpenAI(base_url=f'{self.base_url}/v1', api_key='local', timeout=180, max_retries=0)
+
+        client = connect()
+        restarted = False
+
+        def create(**kwargs):
+            """Reconnect once if the server died. The shared retry logic resends the request."""
+            nonlocal client, restarted
+            try:
+                return client.chat.completions.create(**kwargs)
+            except APIConnectionError:
+                code = self.process.poll() if self.process is not None else None
+                if not restarted and code is not None:
+                    restarted = True
+                    print(f'Local server exited with code {code}. Restarting once. Log at {self.log_path}', flush=True)
+                    client.close()
+                    self.close()
+                    self.start()
+                    client = connect()
+                raise
+
+        return SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+            close=lambda: client.close(),
+        )
 
     def close(self):
         """Stop the inference server and release memory when the notebook finishes."""
@@ -957,32 +751,61 @@ def _illustrate_agent_prompt(method, request, full_prompt):
     return f'{rule}\n\n{first_message}', action
 
 
-class WebShopExperiment:
-    """Share the same notebook workflow across local and hosted model providers."""
+def _navigation_counts(trace):
+    """Count searches and opened listings, including traces saved before navigation flags."""
+    queries, result_sets, opened = set(), set(), set()
+    searches = repeats = 0
+    for step in trace:
+        action = step.get('action') or ''
+        observation = step.get('observation') or ''
+        if step.get('valid') and action.startswith('search['):
+            searches += 1
+            if 'repeated_search' in step:
+                repeats += bool(step['repeated_search'])
+            else:
+                words = frozenset(re.findall(r'[a-z0-9]+', action[7:-1].casefold()))
+                results = frozenset(re.findall(r'^\[([A-Za-z0-9]+)\] ', observation, re.MULTILINE))
+                complete = bool(results) or observation.startswith('No matching products')
+                repeats += words in queries or (complete and results in result_sets)
+                queries.add(words)
+                if complete:
+                    result_sets.add(results)
+        elif step.get('valid') and action.startswith('click['):
+            if 'opened_listing' in step:
+                listing = step['opened_listing']
+            else:
+                # A legacy listing click names the same ID as the item page it opens.
+                match = re.match(r'^Item \[([^\]]+)\]', observation)
+                listing = match[1] if match and match[1].casefold() == action[6:-1].casefold() else None
+            if listing:
+                opened.add(listing)
+    return searches, repeats, len(opened)
 
-    def __init__(self, total_requests=25, human_requests=5, *, provider='local', model=None, saved_only=False):
-        """Select the requests and connect the shared runner to one model provider."""
-        if provider != 'local' and provider not in PROVIDER_MODELS:
-            raise ValueError(f"Choose MODEL_PROVIDER from: local, {', '.join(PROVIDER_MODELS)}.")
-        config = local_model_config(model) if provider == 'local' else model_config(provider, model)
-        standard_synthetic, standard_human = EXPERIMENT_SIZES['sample']
-        max_total = standard_synthetic + standard_human
-        max_human = EXPERIMENT_SIZES['full'][1]
-        if type(total_requests) is not int or not 1 <= total_requests <= max_total:
-            raise ValueError(f'TOTAL_REQUESTS must be an integer from 1 to {max_total}.')
+
+class WebShopExperiment:
+    """Prepare and run the local notebook experiment."""
+
+    def __init__(self, total_requests=25, human_requests=5, *, model, max_steps=None, client_factory=None):
+        """Select the requests and configure the local model."""
+        config = local_model_config(model)
+        original_config = config.copy()
+        # The protocol and budget affect the run identity and saved scores.
+        config['navigation_policy'] = webshop.GUIDED_NAVIGATION_POLICY
+        if max_steps is not None:
+            if type(max_steps) is not int or max_steps < 1:
+                raise ValueError('MAX_STEPS must be a positive integer.')
+            config['max_steps'] = max_steps
+        if type(total_requests) is not int or not 1 <= total_requests <= MAX_REQUESTS:
+            raise ValueError(f'TOTAL_REQUESTS must be an integer from 1 to {MAX_REQUESTS}.')
         if type(human_requests) is not int or human_requests < 0:
             raise ValueError('HUMAN_REQUESTS must be a nonnegative integer.')
-        if human_requests > max_human or human_requests > total_requests:
-            raise ValueError(f'HUMAN_REQUESTS cannot exceed {max_human} or TOTAL_REQUESTS.')
+        if human_requests > MAX_HUMAN or human_requests > total_requests:
+            raise ValueError(f'HUMAN_REQUESTS cannot exceed {MAX_HUMAN} or TOTAL_REQUESTS.')
 
         synthetic_requests = total_requests - human_requests
-        expanded = synthetic_requests > standard_synthetic or human_requests > standard_human
+        expanded = synthetic_requests > SAMPLE_SYNTHETIC or human_requests > SAMPLE_HUMAN
 
-        # Hosted runs keep the original full checkpoint so the saved Gemini results can be reused.
-        if provider != 'local':
-            pool_size = EXPERIMENT_SIZES['full'][0]
-        else:
-            pool_size = max_total if expanded else standard_synthetic
+        pool_size = MAX_REQUESTS if expanded else SAMPLE_SYNTHETIC
         self.catalog, self.practice_request, candidates = _load_request_pool(pool_size)
         homework = _homework_task_sets(candidates, expanded=expanded)
         requested_counts = {'Synthetic held-out': synthetic_requests, 'Human-written': human_requests}
@@ -990,18 +813,11 @@ class WebShopExperiment:
             name: tasks[:requested_counts[name]] for name, tasks in homework.items() if requested_counts[name]
         }
 
-        self.local_model = None
-        if provider == 'local':
-            self.checkpoint_tasks = homework
-            self.local_model = LocalWebShopModel.for_evaluation(self.checkpoint_tasks, config)
-            path = self.local_model.run_dir
-            self.session = EvaluationSession(
-                provider, self.local_model.config, paths=(path / 'checkpoint.sqlite3', path),
-                client_factory=self.local_model.client, saved_only=saved_only,
-            )
-        else:
-            self.checkpoint_tasks = {DEMO_SET: [self.practice_request], **candidates}
-            self.session = EvaluationSession(provider, config, saved_only=saved_only)
+        self.checkpoint_tasks = homework
+        self.original_local_run = LocalWebShopModel.for_evaluation(homework, original_config)
+        self.local_model = LocalWebShopModel.for_evaluation(homework, config)
+        self.client_factory = client_factory or self.local_model.client
+        self.checkpoint = self.local_model.run_dir / 'checkpoint.sqlite3'
         self.episodes = {}
 
     def show_requests(self):
@@ -1015,49 +831,83 @@ class WebShopExperiment:
     def show_practice_checkout(self):
         """Show the purchase and score for one scripted request."""
         table = practice_checkout_table(
-            self.practice_request, self.catalog, results_limit=self.session.config['results_limit'],
+            self.practice_request, self.catalog, results_limit=self.local_model.config['results_limit'],
         )
         webshop.display_light_table(table)
 
     def show_prompt(self, method):
         """Display the first-turn input and an illustrative reply side by side."""
-        prompt = webshop.format_agent_prompt(method, self.practice_request, self.catalog, self.session.config)
+        prompt = webshop.format_agent_prompt(method, self.practice_request, self.catalog, self.local_model.config)
         excerpt, reply = _illustrate_agent_prompt(method, self.practice_request, prompt)
         _display_agent_example((('Prompt excerpt', excerpt), ('Illustrative reply', reply)), full_prompt=prompt)
 
     def evaluate(self, method):
-        """Run or resume one agent and display its scores and a recorded reply."""
+        """Run or resume one agent and display its results."""
+        config = self.local_model.config
+        print(f'Model: {config["model"]}', flush=True)
         try:
-            episodes, _ = self.session.evaluate(
-                self.evaluation_sets, self.catalog, [method], checkpoint_tasks=self.checkpoint_tasks,
-                show_summary=False,
+            run_checkpointed(
+                self.checkpoint_tasks, self.catalog, checkpoint=self.checkpoint,
+                output=self.local_model.run_dir, config=config, client_factory=self.client_factory,
+                selected_task_sets=self.evaluation_sets, methods=(method,),
             )
         except KeyboardInterrupt:
             self.close()
             raise
+        episodes = saved_evaluation(self.evaluation_sets, (method,), config, checkpoint=self.checkpoint)
         self.episodes[method] = episodes
         _display_agent_completion_results(episodes, self.evaluation_sets)
-        self._show_recorded_reply(episodes)
-
-    def _show_recorded_reply(self, episodes):
-        """Show the first saved reply that has model text, without making any new calls."""
-        for episode in episodes.to_dict('records'):
-            for step in episode.get('trace') or []:
-                text = (step.get('model_choice') or step.get('model_output') or '').strip()
-                if text:
-                    excerpt = text[:400].rstrip() + '…' if len(text) > 400 else text
-                    _display_agent_example((
-                        ('Evaluation request', f"{episode['id']} · {episode['instruction']}"),
-                        (f"Recorded model reply · step {step['step']}", excerpt),
-                    ))
-                    return
-        print('No model reply was recorded for this agent.')
+        print(f'Action transcripts and structured episodes saved under {self.local_model.run_dir}', flush=True)
 
     def show_results(self):
         """Compare all three agents in the notebook's presentation order."""
         agents = {'Reason-only': 'Reason-only', 'Act-only': 'Act', 'ReAct': 'ReAct'}
         episodes = {label: self.episodes.get(method, pd.DataFrame()) for label, method in agents.items()}
         display_completion_results(episodes, self.evaluation_sets)
+
+    def show_navigation_diagnostics(self, *, original=False):
+        """Display navigation from the active run or replay the original local checkpoint."""
+        episodes_by_method = self.episodes
+        if original:
+            run = self.original_local_run
+            checkpoint = run.run_dir / 'checkpoint.sqlite3' if run else None
+            if checkpoint is None or not checkpoint.is_file():
+                print('The original local checkpoint is unavailable in this runtime.')
+                return
+            episodes = saved_evaluation(
+                self.evaluation_sets, ('Act', 'ReAct'), run.config, checkpoint=checkpoint,
+            )
+            if episodes.empty:
+                return
+            episodes_by_method = dict(tuple(episodes.groupby('method')))
+
+        rows = []
+        first_react_limit = None
+        for method, label in (('Act', 'Act-only'), ('ReAct', 'ReAct')):
+            for episode in episodes_by_method.get(method, pd.DataFrame()).to_dict('records'):
+                if episode['status'] == 'api_error':
+                    rows.append({'Agent': label, 'Request': episode['id'], 'Status': episode.get('error', 'API error')})
+                    continue
+                trace = episode.get('trace') or []
+                searches, repeats, opened = _navigation_counts(trace)
+                rows.append({
+                    'Agent': label,
+                    'Request': episode['id'],
+                    'Status': episode['status'],
+                    'Turns': episode['steps'],
+                    'Searches': searches,
+                    'Repeated searches': repeats,
+                    'Listings opened': opened,
+                    'Invalid actions': episode.get('invalid_actions'),
+                    'Turns with a thought': sum(bool(step.get('thought')) for step in trace),
+                })
+                if method == 'ReAct' and episode['status'] == 'step_limit' and first_react_limit is None:
+                    first_react_limit = episode
+        if rows:
+            webshop.display_light_table(pd.DataFrame(rows))
+        if first_react_limit is not None:
+            print('ReAct trace for a request that reached the turn limit')
+            print(webshop.format_trace(first_react_limit, max_obs_chars=200))
 
     def explain_results(self):
         """Show the paired comparison and a recorded failure."""
@@ -1066,12 +916,11 @@ class WebShopExperiment:
 
     def close(self):
         """Release a local model started by this experiment."""
-        if self.local_model is not None:
-            self.local_model.close()
+        self.local_model.close()
 
 
 def _completion_metrics(episodes, planned):
-    """Count full rewards and average the scored rewards below 1.0."""
+    """Count full rewards and report the two averages over scored attempts."""
     rewards = pd.Series(dtype=float)
     if not episodes.empty:
         rewards = episodes.loc[episodes['status'].ne('api_error'), 'reward'].dropna()
@@ -1079,6 +928,7 @@ def _completion_metrics(episodes, planned):
     return {
         'Tasks with full reward': f'{rewards.eq(1.0).sum()} / {planned}',
         'Average reward on incomplete tasks': f'{incomplete.mean():.3f}' if not incomplete.empty else '—',
+        'Average reward on all scored tasks': f'{rewards.mean():.3f}' if not rewards.empty else '—',
         'Unscored': planned - len(rewards),
     }
 
@@ -1113,16 +963,6 @@ def explain_results(episode_frames, task_sets):
     """Describe matched evidence and show a representative recorded shopping failure."""
     frames = [frame for frame in episode_frames if frame is not None and not frame.empty]
     episodes = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    if not episodes.empty and {'provider', 'model'} <= set(episodes):
-        for (provider, model), rows in episodes.groupby(['provider', 'model'], sort=False):
-            print(f'Provider: {provider} | Model: {model}')
-            _explain_provider_results(rows, task_sets)
-    else:
-        _explain_provider_results(episodes, task_sets)
-
-
-def _explain_provider_results(episodes, task_sets):
-    """Describe paired results from a single provider and model."""
     planned = len(METHODS) * sum(map(len, task_sets.values()))
     scored = episodes.loc[episodes['status'].ne('api_error')] if not episodes.empty else episodes
     print(f'Held-out outcomes scored: {len(scored)}/{planned}.')
@@ -1156,37 +996,3 @@ def _explain_provider_results(episodes, task_sets):
         failure = failures.iloc[0].to_dict()
         print(f'\nExample failure ({failure["task_set"]}, {failure["status"]})\n'
               + webshop.format_trace(failure, max_obs_chars=150))
-
-
-def main():
-    """Run a seeded, checkpointed experiment with one provider."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--workers', type=int, default=2, choices=range(1, 17))
-    parser.add_argument('--request-interval', type=float, default=REQUEST_INTERVAL,
-                        help='Minimum seconds between request starts across all workers.')
-    parser.add_argument('--export-only', action='store_true', help='Export the current checkpoint without API calls.')
-    parser.add_argument('--provider', choices=PROVIDER_MODELS, default=PROVIDER)
-    parser.add_argument('--mode', choices=EXPERIMENT_SIZES, default=DEFAULT_EXPERIMENT_MODE)
-    args = parser.parse_args()
-    checkpoint, output = provider_paths(args.provider)
-    if args.export_only:
-        export_checkpoint(checkpoint, output)
-        return
-    if not math.isfinite(args.request_interval) or args.request_interval < 0:
-        parser.error('--request-interval must be a finite, nonnegative number.')
-    catalog, practice_request, evaluation = _load_request_pool(EXPERIMENT_SIZES['full'][0])
-    task_sets = {DEMO_SET: [practice_request], **evaluation}
-    selected = {DEMO_SET: [practice_request], **select_experiment_tasks(evaluation, args.mode)}
-    try:
-        run_checkpointed(task_sets, catalog, checkpoint=checkpoint, output=output,
-                         workers=args.workers, minimum_interval=args.request_interval,
-                         provider=args.provider, config=model_config(args.provider),
-                         selected_task_sets=selected)
-    except ProviderQuotaExhausted as error:
-        parser.exit(1, f'{error} The checkpoint is saved for a later resume.\n')
-    except KeyboardInterrupt:
-        parser.exit(130, 'Run interrupted. Completed episodes are saved in the checkpoint.\n')
-
-
-if __name__ == '__main__':
-    main()

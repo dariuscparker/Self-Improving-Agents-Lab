@@ -1,4 +1,4 @@
-"""Execute all study notebooks in fresh kernels, preserving the source notebooks."""
+"""Execute the active WebShop notebooks in fresh kernels with simulated inference."""
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -6,45 +6,62 @@ from tempfile import TemporaryDirectory
 import nbformat
 from nbclient import NotebookClient
 
-MODULE = Path(__file__).resolve().parents[1]
-ROOT = MODULE.parents[1]
-REACT = MODULE.relative_to(ROOT) / "03_react"
+REACT = Path(__file__).resolve().parents[1] / "03_react"
 LOCAL_NOTEBOOK = "03_react_webshop_exp_local_model.ipynb"
-GEMINI_NOTEBOOK = "03_react_webshop_exp.ipynb"
-NOTEBOOKS = (REACT / "03_react_webshop_eda.ipynb", REACT / LOCAL_NOTEBOOK, Path(GEMINI_NOTEBOOK))
+NOTEBOOKS = ("03_react_webshop_eda.ipynb", LOCAL_NOTEBOOK)
 
 
 def run():
-    """Execute temporary notebook copies using cached or public data and saved results."""
+    """Exercise both notebooks using cached or public data and no GPU."""
     with TemporaryDirectory() as directory:
-        copy = Path(directory) / "study"
-        # Copy the published exports while excluding private checkpoints and credentials.
-        shutil.copytree(MODULE, copy / MODULE.relative_to(ROOT), ignore=shutil.ignore_patterns(
-            "__pycache__", ".ipynb_checkpoints", ".env", "outputs", "react_webshop_results",
+        copy = Path(directory) / REACT.name
+        shutil.copytree(REACT, copy, ignore=shutil.ignore_patterns(
+            "__pycache__", ".ipynb_checkpoints", ".env", "results", "react_webshop_results",
         ))
-        shutil.copy2(ROOT / GEMINI_NOTEBOOK, copy / GEMINI_NOTEBOOK)
 
-        for filename in NOTEBOOKS:
-            path = copy / filename
-            notebook = nbformat.read(path, as_version=4)
+        for name in NOTEBOOKS:
+            notebook = nbformat.read(copy / name, as_version=4)
             nbformat.validate(notebook)
             for cell in notebook.cells:
                 if cell.cell_type != "code":
                     continue
-                # Check notebook wiring without starting the local model.
-                if path.name == LOCAL_NOTEBOOK and cell.id == "experiment-setup":
-                    cell.source += "\nexperiment.session.saved_only = True"
-                compile(cell.source, str(filename), "exec")
-            if path.name == GEMINI_NOTEBOOK:
+                if name == LOCAL_NOTEBOOK and cell.id == "experiment-setup":
+                    # Exercise the real agent and checkpoint code with a deterministic client.
+                    cell.source += """
+from types import SimpleNamespace
+import os
+
+# Keep the smoke test entirely in its temporary notebook checkout.
+os.environ["WEBSHOP_CHECKPOINT_DIR"] = str(Path.cwd() / "results" / "test")
+
+def simulated_reply(**request):
+    system = request["messages"][0]["content"]
+    text = '{}' if system.startswith('Choose a product') else 'Action: search[unfindableproduct]'
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
+
+def simulated_client():
+    return SimpleNamespace(
+        close=lambda: None,
+        chat=SimpleNamespace(completions=SimpleNamespace(create=simulated_reply)),
+    )
+
+experiment = results_io.WebShopExperiment(
+    total_requests=TOTAL_REQUESTS, human_requests=HUMAN_REQUESTS, model=LOCAL_MODEL_URL,
+    max_steps=MAX_STEPS, client_factory=simulated_client,
+)
+"""
+                compile(cell.source, name, "exec")
+            if name == LOCAL_NOTEBOOK:
                 notebook.cells.append(nbformat.v4.new_code_cell(
                     "assert len(experiment.episodes) == 3\n"
-                    "assert all(len(rows) == 25 for rows in experiment.episodes.values())"
+                    "assert all(len(rows) == TOTAL_REQUESTS for rows in experiment.episodes.values())\n"
+                    "assert len(list((experiment.local_model.run_dir / 'traces').glob('*.txt'))) == 3\n"
                 ))
             NotebookClient(
                 notebook, timeout=120, kernel_name="python3",
-                resources={"metadata": {"path": str(path.parent)}},
+                resources={"metadata": {"path": str(copy)}},
             ).execute()
-            print(f"Passed {filename}")
+            print(f"Passed {name}")
 
 
 if __name__ == "__main__":

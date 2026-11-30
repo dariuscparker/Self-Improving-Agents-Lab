@@ -1,19 +1,10 @@
 __pycache__/
 .ipynb_checkpoints/
 *.pyc
-react_webshop_results/
 .env
-!.env.example
+/react_webshop_results/
+/results/
 
-!/results/
-/results/*
-!/results/gemini/
-/results/gemini/*
-!/results/gemini/manifest.json
-!/results/gemini/scores.csv
-!/results/gemini/episodes.jsonl.gz
-
-!/data/
 /data/*
 !/data/mini_goals.json
 !/data/mini_products.json

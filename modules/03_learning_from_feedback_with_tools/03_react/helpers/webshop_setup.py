@@ -19,25 +19,29 @@ def install_missing_packages(*packages, cmake=False):
 def load_notebook_modules(*, include_results=False):
     """Import the modules beside this file, including the runner when requested."""
     folder = Path(__file__).resolve().parent
-    names = ('webshopenv', 'helpers', 'webshop_results') if include_results else ('webshopenv', 'helpers')
+    names = ('webshopenv', 'helpers')
+    if include_results:
+        names += ('webshop_display', 'webshop_results')
     missing = [f'{name}.py' for name in names if not (folder / f'{name}.py').is_file()]
     if missing:
         raise ImportError(f'Update the WebShop checkout at {folder}. Missing: {", ".join(missing)}.')
 
     install_missing_packages('pandas', 'requests')
-    folder_path = str(folder)
-    if folder_path in sys.path:
-        sys.path.remove(folder_path)
-    sys.path.insert(0, folder_path)
+    module_path = str(folder.parent)
+    if module_path in sys.path:
+        sys.path.remove(module_path)
+    sys.path.insert(0, module_path)
 
-    # A notebook for another module may have already imported a different helpers.py.
-    for name in ('webshopenv', 'helpers', 'webshop_results'):
-        loaded = sys.modules.get(name)
-        if loaded is not None and Path(getattr(loaded, '__file__', '') or '').resolve() != folder / f'{name}.py':
-            del sys.modules[name]
-    webshop = import_module('helpers')
+    # Import this checkout's package even if a different checkout ran in this kernel.
+    loaded = sys.modules.get('helpers')
+    if loaded is not None and Path(getattr(loaded, '__file__', '') or '').resolve() != folder / '__init__.py':
+        for name in list(sys.modules):
+            if name == 'helpers' or name.startswith('helpers.'):
+                del sys.modules[name]
+
+    webshop = import_module('helpers.helpers')
     if include_results:
-        results = import_module('webshop_results')
+        results = import_module('helpers.webshop_results')
         if not hasattr(results, 'WebShopExperiment'):
             raise ImportError(f'Update webshop_results.py at {folder} to run the experiment.')
         return webshop, results
