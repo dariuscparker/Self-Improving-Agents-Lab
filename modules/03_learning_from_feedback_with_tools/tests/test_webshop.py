@@ -16,9 +16,9 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '03_react'))
-from helpers import helpers
-from helpers.webshopenv import WebShopEnv
-from helpers import webshop_results as results
+from webshop_helpers import helpers
+from webshop_helpers.webshopenv import WebShopEnv
+from webshop_helpers import webshop_results as results
 
 
 class WebShopTests(unittest.TestCase):

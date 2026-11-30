@@ -6,9 +6,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '03_react'))
 
-from helpers import helpers, webshop_results
-from helpers.webshop_audit import episode_metrics, feasibility_rows, full_reward_alternatives, retrieval_rows
-from helpers.webshopenv import WebShopEnv, query_from_instruction
+from webshop_helpers import helpers, webshop_results
+from webshop_helpers.webshop_audit import episode_metrics, feasibility_rows, full_reward_alternatives, retrieval_rows
+from webshop_helpers.webshopenv import WebShopEnv, query_from_instruction
 
 import pandas as pd
 

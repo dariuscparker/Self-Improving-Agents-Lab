@@ -41,6 +41,14 @@ experiment.evaluate = fail_if_live
                     "assert RUN_EXPERIMENT is None\n"
                     "assert not experiment.episodes\n"
                 ))
+                # Selecting smoke must work without any external checkpoint storage.
+                settings = next(cell.source for cell in notebook.cells if cell.id == "dd181dd8")
+                notebook.cells.append(nbformat.v4.new_code_cell(
+                    'from os import environ\n'
+                    'environ.pop("WEBSHOP_CHECKPOINT_DIR", None)\n'
+                    + settings.replace('RUN_EXPERIMENT = None', 'RUN_EXPERIMENT = "smoke"')
+                    + '\nassert CHECKPOINT_DIR == results_io.LOCAL_RESULTS_DIR.resolve()\n'
+                ))
             NotebookClient(
                 notebook, timeout=120, kernel_name="python3",
                 resources={"metadata": {"path": str(copy)}},

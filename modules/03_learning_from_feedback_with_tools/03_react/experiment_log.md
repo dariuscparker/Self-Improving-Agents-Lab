@@ -30,7 +30,7 @@ flowchart LR
     D -->|"Searches again"| B
 ```
 
-The check runs after the simulator accepts an action. This simplified excerpt shows the new-result reminder and its reset. [ShoppingMemory implementation](helpers/helpers.py#L715)
+The check runs after the simulator accepts an action. This simplified excerpt shows the new-result reminder and its reset. [ShoppingMemory implementation](webshop_helpers/helpers.py#L715)
 
 ```python
 if valid and action.startswith('search['):
@@ -56,13 +56,13 @@ elif valid and previous_page == 'results' and env.page == 'item':
 
 The Reason-only cell failed before loading Qwen because the running kernel could not execute `nvidia-smi`. The traceback used WSL paths, which suggests the notebook was still attached to a local Python kernel after the Colab runtime selection.
 
-The GPU check now reports the kernel’s Python path and directory when the device is unavailable. It also checks the standard NVIDIA utility path on WSL when the utility is missing from `PATH`. In VS Code, select the specific A100 Colab server and its Python kernel. Confirm the device from a notebook cell using `!nvidia-smi --query-gpu=name,memory.total --format=csv`. [GPU detection code](helpers/webshop_results.py#L355) · [Colab extension guide](https://github.com/googlecolab/colab-vscode/wiki/User-Guide)
+The GPU check now reports the kernel’s Python path and directory when the device is unavailable. It also checks the standard NVIDIA utility path on WSL when the utility is missing from `PATH`. In VS Code, select the specific A100 Colab server and its Python kernel. Confirm the device from a notebook cell using `!nvidia-smi --query-gpu=name,memory.total --format=csv`. [GPU detection code](webshop_helpers/webshop_results.py#L355) · [Colab extension guide](https://github.com/googlecolab/colab-vscode/wiki/User-Guide)
 
 ## 2026-11-29 · Colab checkout missing the current helpers
 
 **Status** — Setup now reports the helper path it uses and explains how to load the current local version in Colab.
 
-The Colab setup cell requested `03_react/helpers/webshop_setup.py`. The GitHub fallback still had the flat helper layout, so cloning it could not satisfy the new import. Setup now checks for an uploaded package before cloning and names the missing path when the published branch is older. Uploading the current `03_react/helpers/` folder to the active Colab server gives the notebook the same code as the local checkout. [Upload instructions](README.md#use-a-local-helper-version-in-colab)
+The Colab setup cell requested `03_react/helpers/webshop_setup.py`. The GitHub fallback still had the flat helper layout, so cloning it could not satisfy the new import. Setup now checks for an uploaded package before cloning and names the missing path when the published branch is older. Uploading the current `03_react/webshop_helpers/` folder to the active Colab server gives the notebook the same code as the local checkout. [Upload instructions](README.md#use-a-local-helper-version-in-colab)
 
 ## 2026-11-29 · SYN-04961 reference listing fell outside the visible results
 

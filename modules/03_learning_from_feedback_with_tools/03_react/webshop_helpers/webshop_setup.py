@@ -35,12 +35,12 @@ def load_notebook_modules(*, include_results=False):
     # Reload only this package when the setup cell is rerun after a helper update.
     invalidate_caches()
     for name in list(sys.modules):
-        if name == 'helpers' or name.startswith('helpers.'):
+        if name == 'webshop_helpers' or name.startswith('webshop_helpers.'):
             del sys.modules[name]
 
-    webshop = import_module('helpers.helpers')
+    webshop = import_module('webshop_helpers.helpers')
     if include_results:
-        results = import_module('helpers.webshop_results')
+        results = import_module('webshop_helpers.webshop_results')
         if not hasattr(results, 'WebShopExperiment'):
             raise ImportError(f'Update webshop_results.py at {folder} to run the experiment.')
         return webshop, results
