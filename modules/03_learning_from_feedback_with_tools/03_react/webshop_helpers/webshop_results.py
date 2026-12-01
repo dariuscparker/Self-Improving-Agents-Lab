@@ -39,7 +39,9 @@ MODULE_DIR = SOURCE_DIR.parent
 LOCAL_RESULTS_DIR = MODULE_DIR / 'results' / 'local'
 INTERACTIVE_METHODS = ('Act', 'ReAct')
 AGENT_LABELS = {'Act': 'Act-only', 'ReAct': 'ReAct'}
-RULE_METHODS = {'Python': 'Python only', 'Act + Python': 'Act-only + Python'}
+RULE_METHODS = {'Python': 'Python only', 'Act + Python': 'Act-only + Python', 'ReAct + Python': 'ReAct + Python'}
+_ACT_RULE_METHODS = ('Python', 'Act + Python')
+_PUBLISHED_ACT_RULES_RUNNER = 'ab2ee4f7b53e929eed4318d273d9f85729f732ed67cf2a669535d69993cbd470'
 # The new optional environment leaves the two original policies unchanged.
 _BASELINE_HELPER_REVISION = (
     '577e932302fd62f3b7c43cce721f2e6225d5d3bbcb76f8844d3bd3bf67d60c49',
@@ -117,13 +119,15 @@ def run_manifest(task_sets, provider, config):
     """Describe exactly which data, tasks, settings, and code a run uses."""
     uses_python_rules = 'checkout_rules' in config
     sources = [SOURCE_DIR / 'helpers.py', SOURCE_DIR / 'webshopenv.py']
+    methods = INTERACTIVE_METHODS
     if uses_python_rules:
         sources.extend((SOURCE_DIR / 'shopping_rules.py', SOURCE_DIR / 'webshop_results.py'))
+        methods = ('ReAct + Python',) if config.get('checkpoint_scope') == 'react-checkout' else _ACT_RULE_METHODS
     return {
         'provider': provider,
         'config': config,
         'seed': webshop.WEBSHOP_SEED,
-        'methods': list(RULE_METHODS if uses_python_rules else INTERACTIVE_METHODS),
+        'methods': list(methods),
         'task_ids': {name: [goal['id'] for goal in tasks] for name, tasks in task_sets.items()},
         'sha256': {
             path.name if path.parent == SOURCE_DIR else f'data/{path.name}':
@@ -137,9 +141,12 @@ def run_manifest(task_sets, provider, config):
 
 
 def _compatible_manifest(recorded, current):
-    """Reuse the published baseline after the optional environment was added."""
+    """Accept checkpoints from earlier runners when the actual policy was unchanged."""
     if recorded == current:
         return True
+    if current['config'].get('checkpoint_scope') == 'act-checkout':
+        # ReAct + Python has its own scope. Match every field of the previous Act comparison.
+        return recorded == {**current, 'sha256': {**current['sha256'], 'webshop_results.py': _PUBLISHED_ACT_RULES_RUNNER}}
     if current['methods'] != list(INTERACTIVE_METHODS):
         return False
     previous, updated = _BASELINE_HELPER_REVISION
@@ -158,7 +165,8 @@ def _run_episode(goal, method, client, config, catalog):
             env.reset(goal)
             status = shop_with_rules(env, goal['instruction'], config['max_steps'])
             return webshop._episode_summary(env, method, goal, status, env.history, tokens=0), False
-        episode = webshop.model_episode(goal, 'Act', client, config, catalog, environment=env)
+        baseline = method.split(' + ', 1)[0]
+        episode = webshop.model_episode(goal, baseline, client, config, catalog, environment=env)
         return {**episode, 'method': method}, False
     except webshop.ModelRequestError as error:
         return {
@@ -808,23 +816,44 @@ class WebShopExperiment:
         self.client_factory = client_factory or self.local_model.client
         self.checkpoint = self.local_model.run_dir / 'checkpoint.sqlite3'
         self.episodes = {}
+        self.previous_results = ()
 
-    def reuse_baseline_checkpoint(self, previous_results):
-        """Reuse a matching Act-only and ReAct checkpoint from a prior Colab checkout."""
-        if self.checkpoint.exists() or os.getenv('WEBSHOP_CHECKPOINT_DIR'):
-            return
+    def reuse_checkpoints(self, previous_results):
+        """Load compatible scores so the next treatment can run by itself."""
+        self.previous_results = tuple(previous_results)
         config = self.local_model.config
+        self.checkpoint = self._find_checkpoint(self.checkpoint, config)
+        for methods, path, settings in (
+            (INTERACTIVE_METHODS, self.checkpoint, config),
+            (_ACT_RULE_METHODS, *self._rule_checkpoint('Act + Python')),
+            (('ReAct + Python',), *self._rule_checkpoint('ReAct + Python')),
+        ):
+            rows = saved_evaluation(self.evaluation_sets, methods, settings, checkpoint=path)
+            if not rows.empty:
+                for method, episodes in rows.groupby('method', sort=False):
+                    self.episodes[method] = episodes.copy()
+
+    def _find_checkpoint(self, checkpoint, config):
+        """Prefer the current checkpoint, then an exact match from a prior checkout."""
+        if checkpoint.exists() or os.getenv('WEBSHOP_CHECKPOINT_DIR'):
+            return checkpoint
         expected = None
-        for root in previous_results:
-            path = root / self.checkpoint.parent.name / self.checkpoint.name
+        for root in self.previous_results:
+            path = root / checkpoint.parent.name / checkpoint.name
             if not path.is_file():
                 continue
             expected = expected or run_manifest(self.evaluation_sets, 'local', config)
             with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
                 record = connection.execute('SELECT manifest FROM run').fetchone()
             if record and _compatible_manifest(json.loads(record[0]), expected):
-                self.checkpoint = path
-                return
+                return path
+        return checkpoint
+
+    def _rule_checkpoint(self, method):
+        """Keep ReAct + Python separate from the completed Python and Act-only treatments."""
+        scope = 'react-checkout' if method == 'ReAct + Python' else 'act-checkout'
+        config = {**self.local_model.config, 'checkout_rules': CHECKOUT_RULES_VERSION, 'checkpoint_scope': scope}
+        return self._find_checkpoint(LocalWebShopModel(config).run_dir / 'checkpoint.sqlite3', config), config
 
     def show_requests(self):
         """Preview one synthetic and one human-written request without answer fields."""
@@ -871,13 +900,11 @@ class WebShopExperiment:
         print(f'Action transcripts and structured episodes saved under {self.checkpoint.parent}', flush=True)
 
     def evaluate_with_rules(self, method):
-        """Run the Python shopper or Act-only with the Python checkout check."""
+        """Run the Python shopper or an interactive agent with the Python checkout check."""
         if method not in RULE_METHODS:
             raise ValueError(f'{method!r} does not use the Python checkout rules.')
-        config = {**self.local_model.config, 'checkout_rules': CHECKOUT_RULES_VERSION,
-                  'checkpoint_scope': 'act-checkout'}
-        directory = LocalWebShopModel(config).run_dir
-        checkpoint = directory / 'checkpoint.sqlite3'
+        checkpoint, config = self._rule_checkpoint(method)
+        directory = checkpoint.parent
         try:
             run_checkpointed(
                 self.evaluation_sets, self.catalog, checkpoint=checkpoint,
@@ -892,20 +919,20 @@ class WebShopExperiment:
         _display_results(self.episodes, self.evaluation_sets, {method: RULE_METHODS[method]})
 
     def show_all_results(self):
-        """Display the measured methods and compare Act-only with and without the check."""
+        """Display all methods and compare agents with and without the same check."""
         table = _display_results(self.episodes, self.evaluation_sets, {**AGENT_LABELS, **RULE_METHODS})
-        checked_label = RULE_METHODS['Act + Python']
-        rows = table.set_index('Agent').loc[['Act-only', checked_label]]
-        if not rows['Scored'].eq(rows['Planned']).all():
-            print('The Act-only comparison is pending until both Act-only rows are fully scored.')
-            return
-        before, after = rows.loc['Act-only'], rows.loc[checked_label]
-        full = (after['Full-reward success rate'] - before['Full-reward success rate']) * 100
-        reward = after['Average reward'] - before['Average reward']
-        cost = after['Average model tokens'] - before['Average model tokens']
-        print(f'Adding the Python check to Act-only changed full-reward success by {full:+.1f} percentage points, '
-              f'average reward by {reward:+.3f}, and average token use by {cost:+,.0f}. '
-              f'The check blocked {int(after["Checkout blocks"])} checkout attempts.')
+        rows = table.set_index('Agent')
+        for method, label in AGENT_LABELS.items():
+            before, after = rows.loc[label], rows.loc[RULE_METHODS[f'{method} + Python']]
+            if any(row['Scored'] != row['Planned'] for row in (before, after)):
+                print(f'{label} comparison pending until both rows are fully scored.')
+                continue
+            full = (after['Full-reward success rate'] - before['Full-reward success rate']) * 100
+            reward = after['Average reward'] - before['Average reward']
+            cost = after['Average model tokens'] - before['Average model tokens']
+            print(f'Adding the Python check to {label} changed full-reward success by {full:+.1f} percentage points, '
+                  f'average reward by {reward:+.3f}, and average token use by {cost:+,.0f}. '
+                  f'The check blocked {int(after["Checkout blocks"])} checkout attempts.')
 
     def show_agent_example(self, method, *, unsuccessful=False):
         """Display one real transcript from the current run, with the recorded checkout."""

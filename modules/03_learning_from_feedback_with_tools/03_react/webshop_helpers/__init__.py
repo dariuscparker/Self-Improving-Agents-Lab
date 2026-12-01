@@ -8,7 +8,7 @@ import sys
 
 # The experiment notebook uses this revision to skip stale Colab checkouts.
 NOTEBOOK_SETUP_VERSION = 3
-CHECKOUT_RULES_SETUP_VERSION = 2
+CHECKOUT_RULES_SETUP_VERSION = 3
 
 
 def install_missing_packages(*packages, cmake=False):
