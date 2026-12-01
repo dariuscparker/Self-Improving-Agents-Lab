@@ -779,12 +779,12 @@ class ShoppingMemory:
         )
 
 
-def model_episode(goal, mode, client, cfg, products):
+def model_episode(goal, mode, client, cfg, products, *, environment=None):
     """Run one live-model episode on `WebShopEnv`."""
     if mode == 'Reason-only':
         return reason_only_episode(goal, client, cfg, products)
 
-    env = evaluation_env(products, cfg)
+    env = evaluation_env(products, cfg) if environment is None else environment
     env.reset(goal)
     observation = env.observation()
     memory = ShoppingMemory()
@@ -807,6 +807,8 @@ def model_episode(goal, mode, client, cfg, products):
         if action:
             obs, _, done, info = env.step(action)
             valid = info['valid']
+            if info.get('checkout_blocked'):
+                entry['checkout_blocked'] = True
         else:
             obs = 'Invalid format. Output one line starting with Action: search[...] or Action: click[...].'
             done, valid = False, False

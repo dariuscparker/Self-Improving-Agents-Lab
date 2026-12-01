@@ -31,6 +31,7 @@ import requests
 
 from . import helpers as webshop
 from . import install_missing_packages
+from .shopping_rules import CHECKOUT_RULES_VERSION, CheckoutCheckedEnv, shop_with_rules
 from .webshopenv import SEARCH_FEATURES
 
 SOURCE_DIR = Path(__file__).resolve().parent
@@ -38,6 +39,12 @@ MODULE_DIR = SOURCE_DIR.parent
 LOCAL_RESULTS_DIR = MODULE_DIR / 'results' / 'local'
 INTERACTIVE_METHODS = ('Act', 'ReAct')
 AGENT_LABELS = {'Act': 'Act-only', 'ReAct': 'ReAct'}
+RULE_METHODS = {'Python': 'Python only', 'Act + Python': 'Act-only + Python'}
+# The new optional environment leaves the two original policies unchanged.
+_BASELINE_HELPER_REVISION = (
+    '577e932302fd62f3b7c43cce721f2e6225d5d3bbcb76f8844d3bd3bf67d60c49',
+    'd48bdcbc68ca8c1193615a9a03f31332a4071a402bd35c4a0128d151a5a6a9b8',
+)
 REWARD_POLICY = 'confirmed-phrase-v3'
 LOCAL_PROGRESS_INTERVAL = 60
 DEVELOPMENT_COUNT = 20
@@ -108,27 +115,51 @@ def practice_checkout_table(request, catalog, *, results_limit, search_features=
 
 def run_manifest(task_sets, provider, config):
     """Describe exactly which data, tasks, settings, and code a run uses."""
+    uses_python_rules = 'checkout_rules' in config
+    sources = [SOURCE_DIR / 'helpers.py', SOURCE_DIR / 'webshopenv.py']
+    if uses_python_rules:
+        sources.extend((SOURCE_DIR / 'shopping_rules.py', SOURCE_DIR / 'webshop_results.py'))
     return {
         'provider': provider,
         'config': config,
         'seed': webshop.WEBSHOP_SEED,
-        'methods': list(INTERACTIVE_METHODS),
+        'methods': list(RULE_METHODS if uses_python_rules else INTERACTIVE_METHODS),
         'task_ids': {name: [goal['id'] for goal in tasks] for name, tasks in task_sets.items()},
         'sha256': {
             path.name if path.parent == SOURCE_DIR else f'data/{path.name}':
                 hashlib.sha256(path.read_bytes()).hexdigest()
             for path in (
-                SOURCE_DIR / 'helpers.py', SOURCE_DIR / 'webshopenv.py',
+                *sources,
                 *(MODULE_DIR / 'data' / name for name in webshop.WEBSHOP_FILES),
             )
         },
     }
 
 
+def _compatible_manifest(recorded, current):
+    """Reuse the published baseline after the optional environment was added."""
+    if recorded == current:
+        return True
+    if current['methods'] != list(INTERACTIVE_METHODS):
+        return False
+    previous, updated = _BASELINE_HELPER_REVISION
+    if current['sha256']['helpers.py'] != updated:
+        return False
+    return recorded == {**current, 'sha256': {**current['sha256'], 'helpers.py': previous}}
+
+
 def _run_episode(goal, method, client, config, catalog):
     """Keep model failures separate from bugs and shopping-policy failures."""
     try:
-        return webshop.model_episode(goal, method, client, config, catalog), False
+        if method not in RULE_METHODS:
+            return webshop.model_episode(goal, method, client, config, catalog), False
+        env = CheckoutCheckedEnv(catalog, results_limit=config['results_limit'], search_features=config['search_features'])
+        if method == 'Python':
+            env.reset(goal)
+            status = shop_with_rules(env, goal['instruction'], config['max_steps'])
+            return webshop._episode_summary(env, method, goal, status, env.history, tokens=0), False
+        episode = webshop.model_episode(goal, 'Act', client, config, catalog, environment=env)
+        return {**episode, 'method': method}, False
     except webshop.ModelRequestError as error:
         return {
             'id': goal['id'], 'instruction': goal['instruction'], 'method': method,
@@ -172,11 +203,12 @@ def _export(connection, directory, manifest):
 
 def _export_agent_transcripts(episodes, folder):
     """Write one readable action log per agent alongside the structured episode export."""
-    for method in INTERACTIVE_METHODS:
+    for method in (*INTERACTIVE_METHODS, *RULE_METHODS):
         rows = [row for row in episodes if row['method'] == method]
         if rows:
             folder.mkdir(parents=True, exist_ok=True)
-            path = folder / f'{method.lower()}.txt'
+            filename = method.lower().replace(' + ', '-with-')
+            path = folder / f'{filename}.txt'
             staging = path.with_suffix('.tmp')
             contents = '\n\n'.join(episode_actions(row, details=True) for row in rows)
             staging.write_text(contents + '\n', encoding='utf-8')
@@ -198,7 +230,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_f
         if record is None:
             connection.execute('INSERT INTO run VALUES (?)', (json.dumps(manifest),))
             connection.commit()
-        elif json.loads(record[0]) != manifest:
+        elif not _compatible_manifest(json.loads(record[0]), manifest):
             raise ValueError('The checkpoint belongs to different data, settings, or code.')
 
         existing = {ordering: json.loads(row) for ordering, row in connection.execute(
@@ -224,7 +256,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_f
 
         def report(method, message, *, show=False):
             """Publish progress from the same counters used by the checkpoint."""
-            label = 'Act-only' if method == 'Act' else method
+            label = RULE_METHODS.get(method, AGENT_LABELS.get(method, method))
             count, total = scored[method], totals[method]
             if local_display is not None:
                 local_display.status(label, count, total, message, show=show)
@@ -247,13 +279,15 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_f
             _export(connection, output, manifest)
             return
 
-        call_budget = len(remaining) * config['max_steps']
-        print(f'Maximum model calls for remaining episodes: {call_budget} before retries.', flush=True)
-        if local_display is not None:
-            report(methods[0], 'Preparing the local model', show=True)
+        model_episodes = sum(method != 'Python' for _, (_, method, _) in remaining)
+        if model_episodes:
+            call_budget = model_episodes * config['max_steps']
+            print(f'Maximum model calls for remaining episodes: {call_budget} before retries.', flush=True)
+            if local_display is not None:
+                report(methods[0], 'Preparing the local model', show=True)
         try:
             # Run inference on the kernel thread so Interrupt can stop an active request.
-            with closing(client_factory()) as client:
+            with (closing(client_factory()) if model_episodes else nullcontext()) as client:
                 for offset, (index, (split, method, goal)) in enumerate(remaining):
                     report(method, f"Starting {goal['id']} ({split})")
                     episode, stop_run = _run_episode(goal, method, client, config, catalog)
@@ -775,6 +809,23 @@ class WebShopExperiment:
         self.checkpoint = self.local_model.run_dir / 'checkpoint.sqlite3'
         self.episodes = {}
 
+    def reuse_baseline_checkpoint(self, previous_results):
+        """Reuse a matching Act-only and ReAct checkpoint from a prior Colab checkout."""
+        if self.checkpoint.exists() or os.getenv('WEBSHOP_CHECKPOINT_DIR'):
+            return
+        config = self.local_model.config
+        expected = None
+        for root in previous_results:
+            path = root / self.checkpoint.parent.name / self.checkpoint.name
+            if not path.is_file():
+                continue
+            expected = expected or run_manifest(self.evaluation_sets, 'local', config)
+            with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+                record = connection.execute('SELECT manifest FROM run').fetchone()
+            if record and _compatible_manifest(json.loads(record[0]), expected):
+                self.checkpoint = path
+                return
+
     def show_requests(self):
         """Preview one synthetic and one human-written request without answer fields."""
         tasks = pd.concat([pd.DataFrame(rows) for rows in self.evaluation_sets.values()], ignore_index=True)
@@ -809,7 +860,7 @@ class WebShopExperiment:
         try:
             run_checkpointed(
                 self.evaluation_sets, self.catalog, checkpoint=self.checkpoint,
-                output=self.local_model.run_dir, config=config, client_factory=self.client_factory,
+                output=self.checkpoint.parent, config=config, client_factory=self.client_factory,
                 methods=(method,), show_latest=False,
             )
         except KeyboardInterrupt:
@@ -817,7 +868,44 @@ class WebShopExperiment:
             raise
         episodes = saved_evaluation(self.evaluation_sets, (method,), config, checkpoint=self.checkpoint)
         self.episodes[method] = episodes
-        print(f'Action transcripts and structured episodes saved under {self.local_model.run_dir}', flush=True)
+        print(f'Action transcripts and structured episodes saved under {self.checkpoint.parent}', flush=True)
+
+    def evaluate_with_rules(self, method):
+        """Run the Python shopper or Act-only with the Python checkout check."""
+        if method not in RULE_METHODS:
+            raise ValueError(f'{method!r} does not use the Python checkout rules.')
+        config = {**self.local_model.config, 'checkout_rules': CHECKOUT_RULES_VERSION,
+                  'checkpoint_scope': 'act-checkout'}
+        directory = LocalWebShopModel(config).run_dir
+        checkpoint = directory / 'checkpoint.sqlite3'
+        try:
+            run_checkpointed(
+                self.evaluation_sets, self.catalog, checkpoint=checkpoint,
+                output=directory, config=config, client_factory=self.client_factory,
+                methods=(method,), show_latest=False,
+            )
+        except KeyboardInterrupt:
+            self.close()
+            raise
+        self.episodes[method] = saved_evaluation(self.evaluation_sets, (method,), config, checkpoint=checkpoint)
+        print(f'Scores and action traces saved under {directory}', flush=True)
+        _display_results(self.episodes, self.evaluation_sets, {method: RULE_METHODS[method]})
+
+    def show_all_results(self):
+        """Display the measured methods and compare Act-only with and without the check."""
+        table = _display_results(self.episodes, self.evaluation_sets, {**AGENT_LABELS, **RULE_METHODS})
+        checked_label = RULE_METHODS['Act + Python']
+        rows = table.set_index('Agent').loc[['Act-only', checked_label]]
+        if not rows['Scored'].eq(rows['Planned']).all():
+            print('The Act-only comparison is pending until both Act-only rows are fully scored.')
+            return
+        before, after = rows.loc['Act-only'], rows.loc[checked_label]
+        full = (after['Full-reward success rate'] - before['Full-reward success rate']) * 100
+        reward = after['Average reward'] - before['Average reward']
+        cost = after['Average model tokens'] - before['Average model tokens']
+        print(f'Adding the Python check to Act-only changed full-reward success by {full:+.1f} percentage points, '
+              f'average reward by {reward:+.3f}, and average token use by {cost:+,.0f}. '
+              f'The check blocked {int(after["Checkout blocks"])} checkout attempts.')
 
     def show_agent_example(self, method, *, unsuccessful=False):
         """Display one real transcript from the current run, with the recorded checkout."""
@@ -884,10 +972,10 @@ class WebShopExperiment:
         self.local_model.close()
 
 
-def _teaching_metrics(episodes_by_method, planned):
+def _teaching_metrics(episodes_by_method, planned, *, labels=None):
     """Summarize the selected agents' scored episodes and coverage."""
     rows = []
-    for method, label in AGENT_LABELS.items():
+    for method, label in (AGENT_LABELS if labels is None else labels).items():
         episodes = episodes_by_method.get(method, pd.DataFrame())
         scored = episodes.loc[episodes['reward'].notna() & episodes['status'].ne('api_error')] if not episodes.empty else episodes
         row = {'Agent': label, 'Planned': planned, 'Scored': len(scored)}
@@ -907,6 +995,28 @@ def _teaching_metrics(episodes_by_method, planned):
                'Full-reward success rate', 'Purchase completion rate', 'Average actions',
                'Average model tokens', 'Average inference time (s)']
     return pd.DataFrame(rows, columns=columns)
+
+
+def _display_results(episodes, task_sets, labels):
+    """Render the light-theme results and show how often the new check intervened."""
+    table = _teaching_metrics(episodes, sum(map(len, task_sets.values())), labels=labels)
+    table['Checkout blocks'] = [
+        sum(step.get('checkout_blocked', False) for trace in episodes[method]['trace'] for step in trace)
+        if method in RULE_METHODS and method in episodes and not episodes[method].empty else None
+        for method in labels
+    ]
+    _show_results_table(table)
+    return table
+
+
+def _show_results_table(table):
+    """Format the shared metrics for a light-theme notebook table."""
+    display = table.round(3)
+    for column in ('Full-reward success rate', 'Purchase completion rate'):
+        display[column] = table[column].map('{:.1%}'.format, na_action='ignore')
+    if display['Checkout blocks'].notna().any():
+        display['Checkout blocks'] = display['Checkout blocks'].astype('Int64')
+    webshop.display_light_table(display.astype(object).where(display.notna(), '—'))
 
 
 def _explain_teaching_metrics(table):
