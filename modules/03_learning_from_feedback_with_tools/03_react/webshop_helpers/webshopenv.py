@@ -206,6 +206,14 @@ class WebShopEnv:
             p = self.products[self.current]
             # Keep the default item view short. The Description action shows the full text.
             desc = p['description'] if show_full_desc else (p['description'][:320] + ('...' if len(p['description']) > 320 else ''))
+            # Show catalog facts in source order, independent of the shopping request.
+            detail = " ".join(p.get('product_category', '').split())[:100]
+            facts = f"Product category: {detail}\n" if detail and detail != p['category'] else ''
+            attributes = ', '.join(' '.join(value.split()) for value in p.get('attributes', ()))
+            if len(attributes) > 480:
+                attributes = attributes[:481].rsplit(', ', 1)[0] + '…'
+            if attributes:
+                facts += f"Catalog attributes: {attributes}\n"
             opt_lines = [
                 f"{name}: " + ' '.join(f'[{val}]' for val in vals)
                 for name, vals in p['options'].items()
@@ -214,7 +222,7 @@ class WebShopEnv:
             return (
                 f"Item [{p['id']}] {p['title']} | {p['price_text']} | Category: {p['category']}\n"
                 f"Description: {desc or 'No description provided.'}\n"
-                f"{opts_block}\n"
+                f"{facts}{opts_block}\n"
                 f"Selected: {self.selected}\n"
                 "[Description] [Buy Now] [Back to Results] [Back to Search]"
             )

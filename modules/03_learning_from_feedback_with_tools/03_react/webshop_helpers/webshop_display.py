@@ -5,7 +5,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 
-def episode_actions(episode, *, details=False, include_raw=True):
+def episode_actions(episode, *, details=False, include_raw=True, observation_limit=None):
     """Format the store actions and model decisions from one saved episode."""
     label = 'Act-only' if episode['method'] == 'Act' else episode['method']
     status = episode.get('error') or episode['status']
@@ -15,18 +15,52 @@ def episode_actions(episode, *, details=False, include_raw=True):
     for step in episode.get('trace') or []:
         action = step.get('action') or 'No valid action parsed'
         outcome = ' (rejected)' if not step.get('valid', True) else ''
+        if step.get('thought'):
+            lines.append(f"   Thought: {step['thought']}")
         lines.append(f"{step['step']}. {action}{outcome}")
         if step.get('model_choice'):
             lines.append(f"   Model choice: {step['model_choice']}")
-        if step.get('thought'):
-            lines.append(f"   Thought: {step['thought']}")
         if details and (include_raw or not step.get('action')) and step.get('model_output'):
             lines.append(f"   Raw model reply: {step['model_output']}")
-        if details and step.get('observation'):
-            lines.append(f"   Observation: {step['observation']}")
+        if details and (observation := step.get('observation')):
+            if observation_limit is not None and len(observation) > observation_limit:
+                observation = observation[:observation_limit].rstrip() + '…'
+            lines.append(f"   Observation: {observation}")
     if not episode.get('trace'):
         lines.append('No actions were recorded for this attempt.')
     return '\n'.join(lines)
+
+
+def display_agent_example(panels, *, full_prompt=None, scroll=False):
+    """Render a readable transcript using the notebook's light colors and escaped text."""
+    from IPython.display import display
+
+    # Preserve line breaks in prompt and reply text while keeping the cards readable on narrow screens.
+    card_style = (
+        'flex:1 1 260px;min-width:0;border:1px solid #c7d3e1;'
+        'border-radius:8px;background-color:#ffffff;color:#182536;overflow:hidden'
+    )
+    label_style = 'padding:8px 12px;background-color:#e0f3f2;color:#135d60;font-weight:700'
+    text_style = (
+        'margin:0;padding:10px 12px;background-color:#f5f8fc;color:#182536;'
+        'white-space:pre-wrap;overflow-wrap:anywhere'
+    )
+    if scroll:
+        text_style += ';max-height:360px;overflow:auto'
+    cards = [
+        f'<div style="{card_style}"><div style="{label_style}">{escape(label)}</div>'
+        f'<pre style="{text_style}">{escape(text)}</pre></div>'
+        for label, text in panels
+    ]
+    html = '<div style="display:flex;flex-wrap:wrap;gap:12px">' + ''.join(cards) + '</div>'
+    plain = '\n\n'.join(f'{label}\n{text}' for label, text in panels)
+    if full_prompt is not None:
+        html += (
+            '<details style="margin-top:8px"><summary>Full prompt</summary>'
+            f'<pre style="{text_style}">{escape(full_prompt)}</pre></details>'
+        )
+        plain += f'\n\nFull prompt\n{full_prompt}'
+    display({'text/html': html, 'text/plain': plain}, raw=True)
 
 
 def _notebook_renderer():

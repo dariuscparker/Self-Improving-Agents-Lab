@@ -4,7 +4,6 @@ from contextlib import closing, nullcontext, redirect_stdout
 import atexit
 import gzip
 import hashlib
-from html import escape
 from io import StringIO
 import json
 import os
@@ -29,13 +28,14 @@ import pandas as pd
 import requests
 
 from . import helpers as webshop
-from .webshop_display import LocalEvaluationDisplay, episode_actions
+from .webshop_display import LocalEvaluationDisplay, display_agent_example, episode_actions
 from .webshopenv import SEARCH_FEATURES
 
 SOURCE_DIR = Path(__file__).resolve().parent
 MODULE_DIR = SOURCE_DIR.parent
 LOCAL_RESULTS_DIR = MODULE_DIR / 'results' / 'local'
 LEGACY_LOCAL_RESULTS_DIR = MODULE_DIR / 'react_webshop_results' / 'local'
+INTERACTIVE_METHODS = ('Act', 'ReAct')
 METHODS = ('Act', 'Reason-only', 'ReAct')
 AGENT_LABELS = {'Reason-only': 'Reason-only', 'Act': 'Act-only', 'ReAct': 'ReAct'}
 REWARD_POLICY = 'confirmed-phrase-v3'
@@ -112,7 +112,7 @@ def run_manifest(task_sets, provider, config):
         'provider': provider,
         'config': config,
         'seed': webshop.WEBSHOP_SEED,
-        'methods': list(METHODS),
+        'methods': list(config.get('methods', METHODS)),
         'task_ids': {name: [goal['id'] for goal in tasks] for name, tasks in task_sets.items()},
         'sha256': {
             path.name if path.parent == SOURCE_DIR else f'data/{path.name}':
@@ -184,7 +184,7 @@ def _export_agent_transcripts(episodes, folder):
 
 
 def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_factory,
-                     selected_task_sets=None, methods=METHODS):
+                     selected_task_sets=None, methods=METHODS, show_latest=True):
     """Run each missing episode, checkpoint immediately, and stop on hard model failures."""
     manifest = run_manifest(task_sets, 'local', config)
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
@@ -206,7 +206,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_f
         )}
         jobs = [
             (split, method, goal)
-            for split, goals in task_sets.items() for goal in goals for method in METHODS
+            for split, goals in task_sets.items() for goal in goals for method in manifest['methods']
         ]
         active_sets = task_sets if selected_task_sets is None else selected_task_sets
         active_ids = {split: {goal['id'] for goal in goals} for split, goals in active_sets.items()}
@@ -235,7 +235,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_f
         for method in methods:
             remaining_count = totals[method] - scored[method]
             report(method, f'{remaining_count} remaining', show=True)
-        if local_display is not None:
+        if local_display is not None and show_latest:
             saved_rows = [existing[index] for index, _ in selected if index in existing]
             if saved_rows:
                 latest = max(reversed(saved_rows), key=lambda row: row.get('recorded_at_ns', 0))
@@ -268,7 +268,7 @@ def run_checkpointed(task_sets, catalog, *, checkpoint, output, config, client_f
                         scored[method] += 1
                     note = episode.get('error', episode['status'])
                     report(method, f"{episode['id']} ({split}) | {note}")
-                    if local_display is not None:
+                    if local_display is not None and show_latest:
                         local_display.latest(episode)
                     if offset % 10 == 0:
                         _export(connection, output, manifest)
@@ -347,13 +347,13 @@ def local_model_config(model_url, context_size=8192):
     }
 
 
-def _cuda_architecture():
-    """Report the GPU visible to this kernel and return its CUDA architecture."""
+def _cuda_device():
+    """Read the active GPU and its memory in MiB from this kernel."""
     is_wsl = 'microsoft' in platform.release().casefold()
     runtime = 'WSL kernel' if is_wsl else 'Python kernel'
     guidance = (
         f'{runtime}: {sys.executable} (working directory: {Path.cwd()}). '
-        'In VS Code, use Select Kernel → Colab → New Colab Server, choose an NVIDIA GPU such as the L4, '
+        'In VS Code, use Select Kernel → Colab → New Colab Server, choose the A100 (or an L4 for earlier models), '
         'and select that server’s Python kernel. Then rerun setup.'
     )
 
@@ -367,7 +367,7 @@ def _cuda_architecture():
 
     try:
         devices = subprocess.check_output(
-            [executable, '--query-gpu=name,compute_cap', '--format=csv,noheader'],
+            [executable, '--query-gpu=name,compute_cap,memory.total,memory.free', '--format=csv,noheader,nounits'],
             text=True, stderr=subprocess.STDOUT,
         ).strip().splitlines()
     except subprocess.CalledProcessError as error:
@@ -378,11 +378,34 @@ def _cuda_architecture():
     if not devices:
         raise RuntimeError(f'`nvidia-smi` found no GPUs in this notebook kernel. {guidance}')
 
-    name, _, capability = devices[0].rpartition(',')
-    architecture = capability.strip().replace('.', '')
-    if not architecture.isdigit():
-        raise RuntimeError(f'Could not read the GPU compute capability from nvidia-smi: {devices[0]}')
-    print(f'Local GPU: {name.strip()}', flush=True)
+    try:
+        name, capability, total, free = (field.strip() for field in devices[0].split(','))
+        return name, str(int(capability.replace('.', ''))), int(total), int(free)
+    except ValueError as error:
+        raise RuntimeError(f'Could not read GPU details from nvidia-smi: {devices[0]}') from error
+
+
+def _cuda_architecture():
+    """Report the GPU and architecture for older notebooks."""
+    name, architecture, _, _ = _cuda_device()
+    print(f'Local GPU: {name}', flush=True)
+    return architecture
+
+
+# Published file sizes are a pre-download lower-bound check. The server measures actual allocation.
+_FINAL_WEIGHTS_GB = {'Qwen3.6-27B-Q8_0': 28.6, 'Qwen3.6-27B-Q5_K_M': 19.5}
+
+
+def check_local_gpu(config):
+    """Report available VRAM and reject a GPU that cannot hold the chosen weights."""
+    name, architecture, total, free = _cuda_device()
+    print(f'Local GPU: {name} | VRAM free: {free:,} of {total:,} MiB', flush=True)
+    weight_gb = _FINAL_WEIGHTS_GB.get(config['model'])
+    if weight_gb and free * 1024 ** 2 < weight_gb * 10 ** 9:
+        raise RuntimeError(
+            f'{config["model"]} needs about {weight_gb} GB for weights alone. '
+            'Select an A100 with available memory and rerun the GPU check.'
+        )
     return architecture
 
 
@@ -607,7 +630,7 @@ class LocalWebShopModel:
         # Install inference dependencies only when there are episodes left to run.
         from .webshop_setup import install_missing_packages
 
-        architecture = _cuda_architecture()
+        architecture = check_local_gpu(self.config)
         install_missing_packages('huggingface_hub', 'openai')
         from huggingface_hub import hf_hub_download
 
@@ -627,15 +650,25 @@ class LocalWebShopModel:
         command = [str(executable), '--model', weights, '--alias', self.config['model'],
                    '--host', '127.0.0.1', '--port', str(port), '--n-gpu-layers', 'all',
                    '--ctx-size', str(self.config['context_size']), '--parallel', '1',
-                   # Start serving as soon as weights are loaded. The first request initializes GPU kernels.
                    '--jinja', '--reasoning', 'on' if self.config['enable_thinking'] else 'off',
-                   '--no-warmup', '--no-context-shift']
+                   '--no-context-shift']
+        final_model = self.config['model'] in _FINAL_WEIGHTS_GB
+        if final_model:
+            # Keep full GPU offload and the requested context. The default warmup checks compute allocation.
+            command += ['--fit', 'off']
+        else:
+            command.append('--no-warmup')
         with log.open('w', encoding='utf-8') as stream:
             self.process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, env=server_env)
         atexit.register(self.close)
         ready = False
         try:
             _wait_for_local_server(self.process, self.base_url, log)
+            if final_model:
+                _, _, total, free = _cuda_device()
+                print(f'{self.config["model"]} ready with {self.config["context_size"]:,} context tokens. '
+                      f'GPU memory free after startup and warmup: {free:,} of {total:,} MiB. '
+                      f'Allocation details: {log}', flush=True)
             ready = True
         finally:
             if not ready:
@@ -687,38 +720,6 @@ class LocalWebShopModel:
             atexit.unregister(self.close)
 
 
-def _display_agent_example(panels, *, full_prompt=None, scroll=False):
-    """Render a readable transcript using the notebook's light colors and escaped text."""
-    from IPython.display import display
-
-    # Preserve line breaks in prompt and reply text while keeping the cards readable on narrow screens.
-    card_style = (
-        'flex:1 1 260px;min-width:0;border:1px solid #c7d3e1;'
-        'border-radius:8px;background-color:#ffffff;color:#182536;overflow:hidden'
-    )
-    label_style = 'padding:8px 12px;background-color:#e0f3f2;color:#135d60;font-weight:700'
-    text_style = (
-        'margin:0;padding:10px 12px;background-color:#f5f8fc;color:#182536;'
-        'white-space:pre-wrap;overflow-wrap:anywhere'
-    )
-    if scroll:
-        text_style += ';max-height:360px;overflow:auto'
-    cards = [
-        f'<div style="{card_style}"><div style="{label_style}">{escape(label)}</div>'
-        f'<pre style="{text_style}">{escape(text)}</pre></div>'
-        for label, text in panels
-    ]
-    html = '<div style="display:flex;flex-wrap:wrap;gap:12px">' + ''.join(cards) + '</div>'
-    plain = '\n\n'.join(f'{label}\n{text}' for label, text in panels)
-    if full_prompt is not None:
-        html += (
-            '<details style="margin-top:8px"><summary>Full prompt</summary>'
-            f'<pre style="{text_style}">{escape(full_prompt)}</pre></details>'
-        )
-        plain += f'\n\nFull prompt\n{full_prompt}'
-    display({'text/html': html, 'text/plain': plain}, raw=True)
-
-
 def _illustrate_agent_prompt(method, request, full_prompt):
     """Show a short input excerpt and an example of the requested reply format."""
     first_message = full_prompt.split('\n\nFIRST USER MESSAGE\n', 1)[1]
@@ -743,8 +744,6 @@ def _illustrate_agent_prompt(method, request, full_prompt):
         return excerpt, json.dumps({'asin': first_listing['asin'], 'options': options}, ensure_ascii=False)
     query_words = webshop.query_from_instruction(request['instruction']).split()[:6]
     action = f"Action: search[{' '.join(query_words)}]"
-    if method == 'ReAct':
-        action = f'Thought: I’ll look for a matching listing, then check its options.\n{action}'
     return f'{rule}\n\n{first_message}', action
 
 
@@ -773,7 +772,8 @@ class WebShopExperiment:
     """Prepare and run the local notebook experiment."""
 
     def __init__(self, total_requests=25, human_requests=5, *, model, max_steps=None,
-                 results_limit=None, search_features=(), capture_prompts=False, client_factory=None, dataset=None):
+                 results_limit=None, search_features=(), capture_prompts=False, client_factory=None,
+                 dataset=None, methods=None):
         """Select the requests and configure the local model."""
         original_config = local_model_config(model)
         config = evaluation_config(original_config, max_steps=max_steps, results_limit=results_limit,
@@ -796,7 +796,12 @@ class WebShopExperiment:
             name: tasks[:requested_counts[name]] for name, tasks in homework.items() if requested_counts[name]
         }
 
-        self.checkpoint_tasks = homework
+        # The current notebook exports only its selected agents and requests.
+        # Earlier notebooks keep the original full-pool layout for their checkpoints.
+        self.checkpoint_tasks = homework if methods is None else self.evaluation_sets
+        self.methods = tuple(AGENT_LABELS) if methods is None else tuple(methods)
+        if methods is not None:
+            config.update(methods=list(self.methods), task_split=requested_counts)
         self.local_model = LocalWebShopModel.for_evaluation(homework, config)
         self.client_factory = client_factory or self.local_model.client
         self.checkpoint = self.local_model.run_dir / 'checkpoint.sqlite3'
@@ -824,18 +829,20 @@ class WebShopExperiment:
         excerpt, reply = _illustrate_agent_prompt(method, self.practice_request, prompt)
         panels = [('Prompt excerpt', excerpt)]
         if illustrative:
-            panels.append(('Illustrative reply', reply))
-        _display_agent_example(panels, full_prompt=prompt)
+            panels.append(('Illustrative reply (written example)', reply))
+        display_agent_example(panels, full_prompt=prompt)
 
-    def evaluate(self, method, *, show_summary=True):
+    def evaluate(self, method, *, show_summary=True, show_latest=True):
         """Run or resume one agent and display its results."""
+        if method not in self.methods:
+            raise ValueError(f'{method!r} is outside this comparison.')
         config = self.local_model.config
         print(f'Model: {config["model"]}', flush=True)
         try:
             run_checkpointed(
                 self.checkpoint_tasks, self.catalog, checkpoint=self.checkpoint,
                 output=self.local_model.run_dir, config=config, client_factory=self.client_factory,
-                selected_task_sets=self.evaluation_sets, methods=(method,),
+                selected_task_sets=self.evaluation_sets, methods=(method,), show_latest=show_latest,
             )
         except KeyboardInterrupt:
             self.close()
@@ -867,23 +874,28 @@ class WebShopExperiment:
             row['reward'] == 1.0, bool(row.get('purchased_id')),
             any(step.get('thought') for step in row['trace']),
         ))
-        heading = 'Recorded unsuccessful attempt' if unsuccessful else 'Recorded model episode'
-        trace = episode_actions(row, details=True, include_raw=False)
+        heading = 'Recorded model episode'
+        if row['reward'] == 1.0:
+            heading = 'Recorded full-reward episode'
+        elif unsuccessful:
+            heading = 'Recorded attempt below full reward'
+        trace = episode_actions(row, details=True, include_raw=False, observation_limit=360)
         if purchased := row.get('purchased_id'):
             title = next((product['title'] for product in self.catalog if product['id'] == purchased), purchased)
             options = ', '.join(f'{key}: {value}' for key, value in row['selection'].items()) or 'none'
             trace += f'\n\nPurchase: {title}\nSelected options: {options}'
         else:
             trace += '\n\nNo purchase was completed.'
-        _display_agent_example([(heading, trace)], scroll=True)
+        display_agent_example([(heading, trace)], scroll=True)
 
-    def show_comparison(self, *, methods=tuple(AGENT_LABELS)):
+    def show_comparison(self, *, methods=None, include_takeaway=False):
         """Show the selected agents and chart only a complete comparison."""
+        methods = self.methods if methods is None else methods
         table = _teaching_metrics(self.episodes, sum(map(len, self.evaluation_sets.values())), methods=methods)
         display_table = table.round(3)
-        display_table['Full-reward success rate'] = table['Full-reward success rate'].map(
-            '{:.1%}'.format, na_action='ignore',
-        )
+        for column in ('Full-reward success rate', 'Purchase completion rate'):
+            display_table[column] = table[column].map('{:.1%}'.format, na_action='ignore')
+        print(f'Model: {self.local_model.config["model"]}', flush=True)
         webshop.display_light_table(display_table.astype(object).where(display_table.notna(), '—'))
         if not table['Scored'].eq(table['Planned']).all():
             print('The comparison is incomplete. Rerun the agent cells to resume.')
@@ -900,23 +912,14 @@ class WebShopExperiment:
             axis.legend(loc='upper center', bbox_to_anchor=(0.5, -0.13), fontsize=9)
             axis.get_figure().tight_layout()
             plt.show()
+        if include_takeaway:
+            _explain_teaching_metrics(table)
 
     def explain_comparison(self, *, methods=tuple(AGENT_LABELS)):
-        """Report matched performance and model-token differences for ReAct."""
+        """Explain the selected comparison for earlier notebooks."""
         table = _teaching_metrics(self.episodes, sum(map(len, self.evaluation_sets.values())), methods=methods)
-        if not table['Scored'].eq(table['Planned']).all():
-            return
-
-        table = table.set_index('Agent')
-        react = table.loc['ReAct']
-        for label, baseline in table.drop(index='ReAct').iterrows():
-            reward_gap = react['Average reward'] - baseline['Average reward']
-            success_gap = react['Full-reward success rate'] - baseline['Full-reward success rate']
-            print(f'ReAct vs {label} on these requests. Mean reward {reward_gap:+.3f}. '
-                  f'Full-reward success {100 * success_gap:+.1f} percentage points.')
-            token_gap = react['Average model tokens'] - baseline['Average model tokens']
-            if pd.notna(token_gap):
-                print(f'Mean model tokens per request {token_gap:+,.1f}.')
+        if table['Scored'].eq(table['Planned']).all():
+            _explain_teaching_metrics(table)
 
     def show_results(self):
         """Compare all three agents in the notebook's presentation order."""
@@ -951,11 +954,28 @@ def _teaching_metrics(episodes_by_method, planned, *, methods=tuple(AGENT_LABELS
                 'Purchase completion rate': scored['purchased_id'].notna().mean(),
                 'Average actions': scored['steps'].mean(),
                 'Average model tokens': scored['tokens'].mean(),
+                'Average inference time (s)': scored['latency_s'].mean() if 'latency_s' in scored else None,
             })
         rows.append(row)
     columns = ['Agent', 'Planned', 'Scored', 'Average reward', 'Tasks with full reward',
-               'Full-reward success rate', 'Purchase completion rate', 'Average actions', 'Average model tokens']
+               'Full-reward success rate', 'Purchase completion rate', 'Average actions',
+               'Average model tokens', 'Average inference time (s)']
     return pd.DataFrame(rows, columns=columns)
+
+
+def _explain_teaching_metrics(table):
+    """Summarize measured differences using only the matched, scored requests."""
+    rows = table.set_index('Agent')
+    react = rows.loc['ReAct']
+    for label, baseline in rows.drop(index='ReAct').iterrows():
+        reward_gap = react['Average reward'] - baseline['Average reward']
+        success_gap = react['Full-reward success rate'] - baseline['Full-reward success rate']
+        direction = 'higher' if reward_gap > 0 else 'lower' if reward_gap < 0 else 'the same'
+        print(f'ReAct earned {direction} average reward compared with {label} ({reward_gap:+.3f}). '
+              f'Full-reward success changed by {100 * success_gap:+.1f} percentage points.')
+        for column, unit in (('Average model tokens', 'tokens'), ('Average inference time (s)', 'seconds')):
+            if pd.notna(react[column]) and pd.notna(baseline[column]):
+                print(f'Average difference per request: {react[column] - baseline[column]:+,.1f} {unit}.')
 
 
 def _completion_metrics(episodes, planned):
@@ -1001,39 +1021,7 @@ def display_completion_results(agent_episodes, task_sets):
 
 
 def explain_results(episode_frames, task_sets):
-    """Describe matched evidence and show a representative recorded shopping failure."""
-    frames = [frame for frame in episode_frames if frame is not None and not frame.empty]
-    episodes = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    planned = len(METHODS) * sum(map(len, task_sets.values()))
-    scored = episodes.loc[episodes['status'].ne('api_error')] if not episodes.empty else episodes
-    print(f'Held-out outcomes scored: {len(scored)}/{planned}.')
-    if len(scored) < planned:
-        print('Partial evaluation. The saved outcomes do not establish overall performance.')
-    if scored.empty:
-        print('No scored held-out outcomes are available to compare.')
-        return
-    for split in task_sets:
-        rows = scored.loc[scored['task_set'].eq(split)]
-        act = rows.loc[rows['method'].eq('Act')]
-        react = rows.loc[rows['method'].eq('ReAct')]
-        paired = set(act['id']) & set(react['id'])
-        if not paired:
-            print(f'{split} — no paired Act-only and ReAct scores yet.')
-            continue
-        act = act.loc[act['id'].isin(paired)]
-        react = react.loc[react['id'].isin(paired)]
-        print(
-            f'{split} — {len(paired)} paired requests. ReAct minus Act-only: '
-            f'mean reward {react["reward"].mean() - act["reward"].mean():+.3f}, '
-            f'full reward {react["reward"].eq(1).mean() - act["reward"].eq(1).mean():+.1%}, '
-            f'exact match {react["exact_match"].mean() - act["exact_match"].mean():+.1%}, '
-            f'average latency {react["latency_s"].mean() - act["latency_s"].mean():+.2f} s.'
-        )
-        tokens = act['tokens'].notna().all() and react['tokens'].notna().all()
-        if tokens:
-            print(f'  Average reported tokens: ReAct {react["tokens"].mean():,.0f}, Act-only {act["tokens"].mean():,.0f}.')
-    failures = scored.loc[scored['reward'].lt(1.0)]
-    if not failures.empty:
-        failure = failures.iloc[0].to_dict()
-        print(f'\nExample failure ({failure["task_set"]}, {failure["status"]})\n'
-              + webshop.format_trace(failure, max_obs_chars=150))
+    """Keep the legacy report available to archived notebooks."""
+    from .webshop_audit import explain_archived_results
+
+    return explain_archived_results(episode_frames, task_sets)

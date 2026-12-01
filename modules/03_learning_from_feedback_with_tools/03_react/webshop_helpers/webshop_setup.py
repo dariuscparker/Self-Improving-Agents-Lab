@@ -9,6 +9,9 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
+# The experiment notebook uses this revision to skip stale Colab checkouts.
+EXPERIMENT_SETUP_VERSION = 2
+
 
 def install_missing_packages(*packages, cmake=False):
     """Install only the Python packages or build tool absent from the kernel."""
@@ -58,6 +61,8 @@ def load_notebook_data(webshop):
 def load_experiment_notebook():
     """Load the teaching notebook's modules and cached WebShop data together."""
     webshop, results = load_notebook_modules(include_results=True)
+    if not all(hasattr(results, name) for name in ('check_local_gpu', 'INTERACTIVE_METHODS')):
+        raise ImportError(f'Upload the complete webshop_helpers folder. The results helper at {results.__file__} is older than the setup helper.')
     print(f'WebShop setup: {Path(__file__).resolve()}')
     return webshop, results, load_notebook_data(webshop)
 
@@ -73,6 +78,7 @@ def prepare_experiment_notebook(repo_url, branch, module_dir=None, *, staged_che
     if (repo_url, branch) != (upstream, 'main'):
         revision = sha256(f'{repo_url}@{branch}'.encode()).hexdigest()[:10]
         checkouts = (cwd / f'{project}-{revision}',)
+    checkouts = (*checkouts, checkouts[-1].with_name(f'{checkouts[-1].name}-v{EXPERIMENT_SETUP_VERSION}'))
 
     folders = (Path(module_dir).expanduser(),) if module_dir else (
         cwd, cwd / '03_react', *(root / module for root in (cwd, *cwd.parents, *checkouts)),
@@ -84,7 +90,7 @@ def prepare_experiment_notebook(repo_url, branch, module_dir=None, *, staged_che
             if setup_file.resolve() == Path(__file__).resolve():
                 return load_experiment_notebook()
             setup = run_path(str(setup_file))
-            if 'prepare_experiment_notebook' in setup:
+            if setup.get('EXPERIMENT_SETUP_VERSION') == EXPERIMENT_SETUP_VERSION:
                 return setup['load_experiment_notebook']()
     if module_dir:
         raise ImportError(f'Load the matching {entry} under {folders[0]}.')
@@ -99,6 +105,6 @@ def prepare_experiment_notebook(repo_url, branch, module_dir=None, *, staged_che
     if not setup_file.is_file():
         raise FileNotFoundError(f'{entry} is missing from branch {branch!r}. Load the matching 03_react checkout.')
     setup = run_path(str(setup_file))
-    if 'prepare_experiment_notebook' not in setup:
+    if setup.get('EXPERIMENT_SETUP_VERSION') != EXPERIMENT_SETUP_VERSION:
         raise ImportError('This checkout is older than the notebook. Load the matching 03_react/webshop_helpers folder.')
     return setup['load_experiment_notebook']()

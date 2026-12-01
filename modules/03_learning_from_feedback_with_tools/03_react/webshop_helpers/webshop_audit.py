@@ -377,6 +377,45 @@ def run_live_smoke(model_url, *, replicate='smoke'):
     return summary
 
 
+def explain_archived_results(episode_frames, task_sets):
+    """Describe matched evidence and show a representative recorded shopping failure."""
+    frames = [frame for frame in episode_frames if frame is not None and not frame.empty]
+    episodes = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    planned = len(METHODS) * sum(map(len, task_sets.values()))
+    scored = episodes.loc[episodes['status'].ne('api_error')] if not episodes.empty else episodes
+    print(f'Held-out outcomes scored: {len(scored)}/{planned}.')
+    if len(scored) < planned:
+        print('Partial evaluation. The saved outcomes do not establish overall performance.')
+    if scored.empty:
+        print('No scored held-out outcomes are available to compare.')
+        return
+    for split in task_sets:
+        rows = scored.loc[scored['task_set'].eq(split)]
+        act = rows.loc[rows['method'].eq('Act')]
+        react = rows.loc[rows['method'].eq('ReAct')]
+        paired = set(act['id']) & set(react['id'])
+        if not paired:
+            print(f'{split} — no paired Act-only and ReAct scores yet.')
+            continue
+        act = act.loc[act['id'].isin(paired)]
+        react = react.loc[react['id'].isin(paired)]
+        print(
+            f'{split} — {len(paired)} paired requests. ReAct minus Act-only: '
+            f'mean reward {react["reward"].mean() - act["reward"].mean():+.3f}, '
+            f'full reward {react["reward"].eq(1).mean() - act["reward"].eq(1).mean():+.1%}, '
+            f'exact match {react["exact_match"].mean() - act["exact_match"].mean():+.1%}, '
+            f'average latency {react["latency_s"].mean() - act["latency_s"].mean():+.2f} s.'
+        )
+        tokens = act['tokens'].notna().all() and react['tokens'].notna().all()
+        if tokens:
+            print(f'  Average reported tokens: ReAct {react["tokens"].mean():,.0f}, Act-only {act["tokens"].mean():,.0f}.')
+    failures = scored.loc[scored['reward'].lt(1.0)]
+    if not failures.empty:
+        failure = failures.iloc[0].to_dict()
+        print(f'\nExample failure ({failure["task_set"]}, {failure["status"]})\n'
+              + webshop.format_trace(failure, max_obs_chars=150))
+
+
 def main():
     """Export all eight retrieval conditions and checkout feasibility without an LLM."""
     from argparse import ArgumentParser
