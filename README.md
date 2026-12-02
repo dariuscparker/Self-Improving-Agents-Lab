@@ -3,10 +3,9 @@
 Independent, notebook-based implementations inspired by Stanford CS329A:
 Self-Improving AI Agents.
 
-This repository is a work in progress. The first two modules are present now:
-test-time compute scaling and robust verification. Module 03 includes the
-WebShop data exploration and ReAct experiment. Remaining sections are planned
-from the CS329A syllabus at https://cs329a.stanford.edu/.
+The available modules cover test-time compute, robust verification, and ReAct
+with WebShop. Planned modules follow the CS329A syllabus at
+https://cs329a.stanford.edu/.
 
 ## Course Reference
 
@@ -26,7 +25,7 @@ future research directions.
 | --- | --- | --- | --- |
 | 01 - Test-Time Compute | In progress / implemented | `modules/01_test_time_compute/` | GSM8K reasoning with baseline sampling, self-consistency, difficulty bins, and sequential revision chains |
 | 02 - Robust Verification | In progress / implemented | `modules/02_robust_verification/` | HumanEval code generation with pass@k, oracle best-of-N, public-test verifiers, and LLM judge selection |
-| 03 - Learning from Feedback with Tools/Code | In progress | [Module 03](modules/03_learning_from_feedback_with_tools/) | ReAct shopping agents and evaluation on WebShop |
+| 03 - Learning from Feedback with Tools/Code | Implemented | [Module 03](modules/03_learning_from_feedback_with_tools/) | ReAct and rule-based shopping on WebShop |
 | 04 - Multi-Step Reasoning and Planning | Planned | TBD | Decomposition, planning, tree search, adaptive branching, and agentic workflows |
 | 05 - Train-Time Scaling / RL | Planned | TBD | Self-training, reinforcement learning for reasoning, and scalable post-training systems |
 | 06 - Open-Ended Evolution of Agents | Planned | TBD | Automated agent design, AI scientist-style loops, and open-ended improvement |
@@ -69,6 +68,18 @@ Key ideas:
 - Public-test verifier selection
 - LLM-as-judge selection
 - Failure analysis and result artifacts
+
+### 03 - ReAct with WebShop
+
+This module explores a small WebShop catalog and simulates the tools an agent
+uses to search, open listings, select options, and check out. The experiment
+compares Act-only, ReAct, and a rule-based Python shopper on the same 20
+requests. The results summarize full-reward success, average reward, and
+inference cost.
+
+- [Part 1 · Explore the WebShop data](modules/03_learning_from_feedback_with_tools/03_react/03_react_webshop_eda.ipynb)
+- [Part 2 · Run the ReAct experiment](modules/03_learning_from_feedback_with_tools/03_react/03_react_webshop_exp.ipynb)
+- [Colab setup and shared helpers](modules/03_learning_from_feedback_with_tools/03_react/README.md)
 
 ## Setup
 
